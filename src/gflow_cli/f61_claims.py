@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from unicodedata import normalize
 from uuid import uuid4
 
@@ -73,6 +74,24 @@ def _check_target(target: object) -> None:
         raise ValueError("目标无效")
     _norm(target.account)
     _norm(target.project)
+
+
+_T = TypeVar("_T")
+
+
+async def _finish(operation: Awaitable[_T]) -> _T:
+    """取消只阻止下一步。当前回调可能在工作线程中，连同落账一起等完再解锁。"""
+    task = asyncio.ensure_future(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            # 多次取消不能越过持锁边界。外层仍收到最先发生的取消。
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+        if not task.cancelled():
+            task.exception()
+        raise
 
 
 class ClaimQueue:
@@ -240,31 +259,42 @@ class ClaimQueue:
             if isinstance(claim, str):
                 return claim
             if prepare is not None:
-                prepared: object = await prepare(key, target)
+                prepared: object = await _finish(prepare(key, target))
                 if prepared is not None:
                     raise ValueError("预检必须成功返回空值，否则停止提交")
             self._move(claim, "claimed", "pending")
-            media = await submit(key, target)
-            return await self._fetch(replace(claim, media=media), "pending", download)
+            bound = await _finish(self._submit(claim, submit))
+            if bound is None:
+                return "manual"
+            return await _finish(self._fetch(bound, download))
         finally:
             lease.release()
+
+    async def _submit(
+        self, claim: Attempt, submit: Callable[[str, Target], Awaitable[str]]
+    ) -> Attempt | None:
+        media = await submit(claim.key, claim.target)
+        return self._bind(replace(claim, media=media))
+
+    def _bind(self, attempt: Attempt) -> Attempt | None:
+        try:
+            _norm(attempt.media)
+        except ValueError:
+            self._move(replace(attempt, media=None), "pending", "manual")
+            return None
+        try:
+            self._move(attempt, "pending", "download")
+        except sqlite3.IntegrityError:
+            self._move(replace(attempt, media=None), "pending", "manual")
+            return None
+        return attempt
 
     async def _fetch(
         self,
         attempt: Attempt,
-        state: str,
         download: Callable[[str, Target, str], Awaitable[bytes]],
     ) -> str:
         media = attempt.media
-        if state == "pending":
-            try:
-                if media is None:
-                    raise ValueError("缺少成图编号")
-                _norm(media)
-                self._move(attempt, state, "download")
-            except (ValueError, sqlite3.IntegrityError):
-                self._move(replace(attempt, media=None), state, "manual")
-                return "manual"
         if media is None:
             raise ValueError("缺少已确认的成图编号")
         data = await download(attempt.key, attempt.target, media)
@@ -301,12 +331,18 @@ class ClaimQueue:
             if state == "claimed":
                 self._move(current, state, "ready")
                 return "ready"
-            proof = await verify(current)
+            proof = await _finish(verify(current))
             if not _matches(current, proof):
                 self._move(current, state, "manual")
                 return "manual"
             assert proof is not None
-            return await self._fetch(proof, state, download)
+            if state == "pending":
+                if self._bind(proof) is None:
+                    return "manual"
+            else:
+                # 查证期间可能已改派。下载前再次比较领取标识、账号、项目和媒体。
+                self._move(proof, state, "download")
+            return await _finish(self._fetch(proof, download))
         finally:
             lease.release()
 

@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import sqlite3
+import threading
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -60,10 +61,11 @@ async def test_denied(q):
 
 async def test_cancel_during_prepare(q):
     entered = asyncio.Event()
+    release = asyncio.Event()
 
     async def wait(*args):
         entered.set()
-        await asyncio.Event().wait()
+        await release.wait()
 
     submit = AsyncMock()
     run = asyncio.create_task(
@@ -75,6 +77,7 @@ async def test_cancel_during_prepare(q):
     assert await q.execute("three", A, submit=submit, download=AsyncMock()) == "busy"
     assert await q.recover("one", A, verify=AsyncMock(), download=AsyncMock()) == "busy"
     run.cancel()
+    release.set()
     with pytest.raises(asyncio.CancelledError):
         await run
     verify = AsyncMock()
@@ -233,3 +236,105 @@ async def test_stale_claim(q, tmp_path):
     with pytest.raises(ValueError):
         await q.execute("one", A, prepare=stale, submit=submit, download=AsyncMock())
     submit.assert_not_awaited()
+
+
+def _probe_busy(path):
+    queue = ClaimQueue(path)
+    queue.register(
+        replace(ONE, key="different", style="new", targets=frozenset({Target("alpha", "q")}))
+    )
+    other = asyncio.run(
+        queue.execute(
+            "different",
+            Target("alpha", "q"),
+            submit=AsyncMock(return_value="other"),
+            download=AsyncMock(return_value=b"ok"),
+        )
+    )
+    assert other == "busy"
+    retry = asyncio.run(
+        queue.recover(
+            "one",
+            A,
+            verify=AsyncMock(return_value=queue.attempt("one")),
+            download=AsyncMock(return_value=b"retry"),
+        )
+    )
+    assert retry == "busy"
+
+
+@pytest.mark.parametrize("phase", ["submit", "download", "verify", "recover"])
+async def test_timeout_holds_lease_until_worker_stops(q, tmp_path, phase):
+    started = asyncio.Event()
+    release = threading.Event()
+
+    async def block(*args):
+        started.set()
+        assert await asyncio.to_thread(release.wait, 20)
+        return {"submit": "media", "verify": args[0]}.get(phase, b"result")
+
+    submit = AsyncMock(return_value="media")
+    download = AsyncMock(return_value=b"result")
+    if phase in ("verify", "recover"):
+        with pytest.raises(OSError):
+            await q.execute("one", A, submit=submit, download=AsyncMock(side_effect=OSError))
+        op = q.recover(
+            "one",
+            A,
+            verify=block if phase == "verify" else AsyncMock(return_value=q.attempt("one")),
+            download=block if phase == "recover" else download,
+        )
+    else:
+        op = q.execute(
+            "one",
+            A,
+            submit=block if phase == "submit" else submit,
+            download=block if phase == "download" else download,
+        )
+
+    run = asyncio.create_task(op)
+    await asyncio.wait_for(started.wait(), 5)
+    timer = asyncio.create_task(asyncio.wait_for(run, 0))
+    try:
+        while not run.cancelling() and not run.done():
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        run.cancel()
+        await asyncio.sleep(0)
+        ctx = multiprocessing.get_context("spawn")
+        child = ctx.Process(target=_probe_busy, args=(tmp_path / "queue.db",))
+        child.start()
+        await asyncio.to_thread(child.join, 10)
+    finally:
+        release.set()
+        with pytest.raises(TimeoutError):
+            await timer
+    assert child.exitcode == 0
+    assert q.status("one") == ("download" if phase in ("submit", "verify") else "done")
+    download.assert_not_awaited()
+    if phase in ("download", "recover"):
+        assert q.result("one") == b"result"
+    assert (
+        await q.execute("three", A, submit=AsyncMock(return_value="after"), download=download)
+        == "done"
+    )
+
+
+async def test_recheck_owner_after_verification(q, tmp_path):
+    with pytest.raises(OSError):
+        await q.execute(
+            "one",
+            A,
+            submit=AsyncMock(return_value="media"),
+            download=AsyncMock(side_effect=OSError),
+        )
+
+    async def verify(current):
+        with sqlite3.connect(tmp_path / "queue.db") as db:
+            db.execute("UPDATE claims SET token='other' WHERE task='one'")
+        return current
+
+    download = AsyncMock(return_value=b"wrong")
+    with pytest.raises(ValueError):
+        await q.recover("one", A, verify=verify, download=download)
+    download.assert_not_awaited()

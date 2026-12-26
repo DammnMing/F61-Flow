@@ -39,7 +39,9 @@ with TemporaryDirectory() as directory:
 
 ## 单独恢复
 
-调用 `await queue.recover(key, target, verify=verify, download=download)`，仅原账号及项目可恢复。没有提交参数。原进程仍持锁时返回 `busy`。回调报错或取消向外传播，保留最近的持久化阶段。
+调用 `await queue.recover(key, target, verify=verify, download=download)`，仅原账号及项目可恢复。没有提交参数。原进程仍持锁时返回 `busy`。回调报错或取消向外传播，保留最近的持久化阶段。补取前再次核对领取标识及归属。
+
+外层取消或超时会等待当前回调结束后再释放账号锁，不启动下一步。提交已取得的媒体编号、下载已取得的完整字节仍会落账。调用方收到超时后应先查询状态。等待时间可能超过外层超时值。适配器须设置底层操作超时，并在关联线程或子进程真正停止后才返回或抛错。退出事件循环前应先等待队列操作结束，不能遗留脱离回调的后台操作。
 
 | 阶段 | 允许动作 |
 | --- | --- |
