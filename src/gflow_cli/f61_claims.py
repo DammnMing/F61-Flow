@@ -12,7 +12,10 @@ from typing import TYPE_CHECKING, TypeVar
 from unicodedata import normalize
 from uuid import uuid4
 
+from gflow_cli.config import get_settings
+from gflow_cli.errors import ConfigurationError
 from gflow_cli.f61_assets import Target
+from gflow_cli.f61_resident import AccountLedger
 from gflow_cli.profile_lease import ProfileLease
 
 if TYPE_CHECKING:
@@ -72,7 +75,8 @@ def _identity(entry: Entry) -> str:
 def _check_target(target: object) -> None:
     if not isinstance(target, Target):
         raise ValueError("目标无效")
-    _norm(target.account)
+    if "@" in _norm(target.account):
+        raise ValueError("请传入账号摘要，禁止使用邮箱")
     _norm(target.project)
 
 
@@ -92,6 +96,10 @@ async def _finish(operation: Awaitable[_T]) -> _T:
         if not task.cancelled():
             task.exception()
         raise
+
+
+def _ledger(target: Target, key: str) -> AccountLedger:
+    return AccountLedger(get_settings().home, _norm(target.account), "claim:" + _norm(key))
 
 
 class ClaimQueue:
@@ -207,6 +215,15 @@ class ClaimQueue:
             state = self._status(db, key)
             if state != "ready":
                 return "duplicate" if state == "duplicate" else "not_ready"
+            # The process lease ends on a crash. A pending submit survives it.
+            if _ledger(target, key).blocked() or any(
+                _norm(row[0]) == _norm(target.account)
+                for row in db.execute(
+                    "SELECT DISTINCT account FROM claims "
+                    "WHERE status IN ('claimed','pending','download','manual')"
+                )
+            ):
+                return "busy"
             attempt = Attempt(key, target, uuid4().hex, None)
             db.execute(
                 "UPDATE claims SET status='claimed',account=?,project=?,token=? WHERE id=?",
@@ -262,6 +279,7 @@ class ClaimQueue:
                 prepared: object = await _finish(prepare(key, target))
                 if prepared is not None:
                     raise ValueError("预检必须成功返回空值，否则停止提交")
+            _ledger(target, key).begin(claim.token)
             self._move(claim, "claimed", "pending")
             bound = await _finish(self._submit(claim, submit))
             if bound is None:
@@ -301,7 +319,15 @@ class ClaimQueue:
         if type(data) is not bytes or not data:
             self._move(attempt, "download", "manual")
             return "manual"
+        ledger = _ledger(attempt.target, attempt.key)
+        # The unresolved row excludes other submissions until done is durable.
+        try:
+            ledger.reconcile(media, attempt.token, validate_only=True)
+        except ConfigurationError:
+            self._move(attempt, "download", "manual")
+            return "manual"
         self._move(attempt, "download", "done", data)
+        ledger.reconcile(media, attempt.token)
         return "done"
 
     async def recover(
@@ -325,10 +351,14 @@ class ClaimQueue:
                 ).fetchone()
             if target not in entry.targets or target != Target(account, project):
                 return "unauthorized"
+            if state == "done":
+                self.result(key)
+                _ledger(target, key).reconcile(media, token)
             if state not in ("claimed", "pending", "download"):
                 return "not_ready"
             current = Attempt(key, target, token, media)
             if state == "claimed":
+                _ledger(target, key).release_unsubmitted(token)
                 self._move(current, state, "ready")
                 return "ready"
             proof = await _finish(verify(current))

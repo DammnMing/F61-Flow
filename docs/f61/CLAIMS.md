@@ -4,10 +4,11 @@
 
 ## 使用同一份账本
 
-全部执行器、调度器和恢复进程共用一个本机 SQLite 文件，放在仓库外。不要分账号建库、复制运行中的数据库或放在网络共享盘。旧任务、既有成图和未决回执须在登记前单独核对。示例仅使用临时目录和替身。
+全部执行器、调度器和恢复进程共用一个本机 SQLite 文件，放在仓库外。不要分账号建库、复制运行中的数据库或放在网络共享盘。旧任务、既有成图和未决回执须在登记前单独核对。示例在独立 Python 进程中运行，使用临时主目录和替身。真实接入须传与批次相同的账号 SHA-256 摘要，禁止传邮箱。
 
 ```python
 import asyncio
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,6 +25,7 @@ async def download(key, target, media):
 
 
 with TemporaryDirectory() as directory:
+    os.environ["GFLOW_CLI_HOME"] = directory
     queue = ClaimQueue(Path(directory) / "claims.sqlite")
     owner = Target("sample-account", "sample-project")
     queue.register(Entry("job", "batch", "style", "blue", "v1", frozenset({owner})))

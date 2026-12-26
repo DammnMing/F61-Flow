@@ -18,16 +18,25 @@ from uuid import UUID, uuid4
 
 from PIL import Image
 from playwright.async_api import BrowserContext, CDPSession
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import GenerationCheckpoint
 from gflow_cli.api.image import Aspect, ImageRef, Model, ThinkingLevel
+from gflow_cli.api.submit_policy import BrowserVisibility
 from gflow_cli.api.transports._f61_binding import StrictImageRequest
 from gflow_cli.auth.verification import find_emails
 from gflow_cli.config import Settings, get_settings
 from gflow_cli.f61_assets import Index, Target
 from gflow_cli.f61_cloud import FlowCloud, linked
+from gflow_cli.f61_resident import AccountLedger
 from gflow_cli.f61_sync import Entry, Sync
 from gflow_cli.profile_store import is_valid_profile_name, read_account_file
 
@@ -71,9 +80,23 @@ class Job(_Record):
     mannequin: Reference
     front: Reference
     back: Reference
+    bottom_front: Reference | None = None
+    bottom_back: Reference | None = None
+
+    @model_validator(mode="after")
+    def paired(self) -> Job:
+        if (self.bottom_front is None) != (self.bottom_back is None):
+            raise ValueError("下装正反面必须成对提供")
+        return self
+
+    def validate_files(self) -> None:
+        for ref in self.refs:
+            ref.read()
 
     @property
     def refs(self) -> tuple[Reference, ...]:
+        if self.bottom_front and self.bottom_back:
+            return self.mannequin, self.front, self.back, self.bottom_front, self.bottom_back
         return self.mannequin, self.front, self.back
 
 
@@ -83,14 +106,14 @@ class Batch(_Record):
     project: UUID
     jobs: tuple[Job, ...] = Field(min_length=1, max_length=10)
     model: Literal["BELUGA_THINKING_MED"] = "BELUGA_THINKING_MED"
-    aspect: Literal["16:9"] = "16:9"
+    aspect: Literal["16:9", "9:16"] = "16:9"
     thinking: Literal["high"] = "high"
     count: Literal[1] = 1
 
     def intent(self, job: Job) -> dict[str, object]:
         return {
             **self.model_dump(mode="json", exclude={"jobs"}),
-            "job": job.model_dump(mode="json"),
+            "job": job.model_dump(mode="json", exclude_none=True),
         }
 
 
@@ -101,7 +124,7 @@ class _Receipt(_Record):
     media: Text
     workflow: Text
     intent_sha256: Digest
-    reference_ids: tuple[Text, Text, Text]
+    reference_ids: tuple[Text, Text, Text] | tuple[Text, Text, Text, Text, Text]
     route: Literal["ui"]
     retried: Literal[False]
     download_attempts: int = Field(ge=1)
@@ -119,10 +142,10 @@ def _save(path: Path, value: object) -> None:
         os.fsync(stream.fileno())
 
 
-def _inspect(path: Path) -> dict[str, object]:
+def _inspect(path: Path, aspect: object) -> dict[str, object]:
     with Image.open(path, formats=("JPEG", "PNG", "WEBP")) as image:
         image.load()
-        if abs(image.width / image.height - 16 / 9) > 0.01:
+        if abs(image.width / image.height - (9 / 16 if aspect == "9:16" else 16 / 9)) > 0.01:
             raise ValueError("成图比例不符，停止对账")
         extension = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}[str(image.format)]
         return dict(
@@ -141,12 +164,17 @@ def _completed(folder: Path, intent: dict[str, object], *, pending: bool = False
         receipt = _Receipt.model_validate_json(path.read_bytes())
         if receipt.intent_sha256 != sha256((folder / "intent.json").read_bytes()).hexdigest():
             raise ValueError("回执与提交意图不符")
-        if json.loads((folder / "bound.json").read_bytes()) != list(receipt.reference_ids):
+        job = Job.model_validate(intent["job"])
+        if (
+            len(set(receipt.reference_ids)) != len(job.refs)
+            or len(receipt.reference_ids) != len(job.refs)
+            or json.loads((folder / "bound.json").read_bytes()) != list(receipt.reference_ids)
+        ):
             raise ValueError("挂载记录不符")
         remote = json.loads((folder / "remote_started.json").read_bytes())
         if remote["media_ids"] != [receipt.media] or remote["workflow_ids"] != [receipt.workflow]:
             raise ValueError("媒体编号不符")
-        details = _inspect(folder / receipt.file)
+        details = _inspect(folder / receipt.file, intent["aspect"])
         if any(getattr(receipt, k) != v for k, v in details.items()):
             raise ValueError("成图已变更")
         return receipt
@@ -157,18 +185,23 @@ def _completed(folder: Path, intent: dict[str, object], *, pending: bool = False
 def _preflight(
     batch: Batch, root: Path | None, authorized: int, index: Index | None = None
 ) -> tuple[list[Job], set[str]]:
+    if index is not None and any(job.bottom_front for job in batch.jobs):
+        raise ValueError("五图需使用本地批次，单款索引不能核验下装")
     pending: list[Job] = []
     media: set[str] = set()
     keys: set[str] = set()
     pairs: set[frozenset[str]] = set()
     for job in batch.jobs:
-        pair = frozenset((job.front.sha256, job.back.sha256))
-        if job.key.lower() in keys or pair in pairs or len({r.sha256 for r in job.refs}) != 3:
-            raise ValueError("任务键、款色实拍或三图重复")
+        pair = frozenset(r.sha256 for r in job.refs[1:])
+        if (
+            job.key.lower() in keys
+            or pair in pairs
+            or len({r.sha256 for r in job.refs}) != len(job.refs)
+        ):
+            raise ValueError("任务键、款色实拍或参考图重复")
         keys.add(job.key.lower())
         pairs.add(pair)
-        for ref in job.refs:
-            ref.read()
+        job.validate_files()
         if root is None:
             pending.append(job)
             continue
@@ -217,14 +250,20 @@ async def verify_identity(context: BrowserContext, account: str) -> None:
 
 
 def _check_chips(paths: list[Path], ids: tuple[str, ...], chips: list[dict[str, str]]) -> None:
-    if len(ids) != 3 or len(set(ids)) != 3 or not all(ids) or len(chips) != 3:
-        raise ValueError("三图挂载数量或编号异常")
+    if (
+        len(paths) not in (3, 5)
+        or len(ids) != len(paths)
+        or len(set(ids)) != len(paths)
+        or not all(ids)
+        or len(chips) != len(paths)
+    ):
+        raise ValueError("参考图挂载数量或编号异常")
     for path, chip in zip(paths, chips, strict=True):
         # 上传器为每个文件名追加独立的八位随机标签。
         name = chip.get("text", "").strip().removeprefix("@").strip()
         pattern = rf"{re.escape(path.stem)}-[0-9a-f]{{8}}{re.escape(path.suffix)}"
         if chip.get("reference_type") != "media" or not re.fullmatch(pattern, name):
-            raise ValueError("三图挂载顺序不符，禁止提交")
+            raise ValueError("参考图挂载顺序不符，禁止提交")
 
 
 async def _one(
@@ -237,7 +276,14 @@ async def _one(
     media: set[str],
     prepared: dict[str, Entry] | None = None,
     authorize: Callable[[], None] | None = None,
-) -> None:
+) -> AccountLedger:
+    owner = read_account_file(get_settings().profile_subdir(batch.profile))
+    if not owner or sha256(owner.encode()).hexdigest() != batch.account_sha256:
+        raise ValueError("账号归属已改变")
+    ledger = AccountLedger(
+        get_settings().home, batch.account_sha256, f"batch:{batch.project}:{job.key.casefold()}"
+    )
+    ledger.check()
     start = time.monotonic()
     folder = root / f"job-{job.key.lower()}"
     with TemporaryDirectory(dir=root) as temp:
@@ -247,6 +293,8 @@ async def _one(
 
         def checkpoint(event: GenerationCheckpoint) -> None:
             _save(folder / f"{event.phase}.json", asdict(event))
+            if event.phase == "submit_attempted":
+                ledger.begin(run)
             if event.phase == "submit_refused" or len(event.media_ids) > 1:
                 raise ValueError("提交被拒绝或数量异常，请对账")
 
@@ -291,7 +339,7 @@ async def _one(
         )
         receipt = _Receipt.model_validate(
             dict(
-                **_inspect(target),
+                **_inspect(target, batch.aspect),
                 pid=pid,
                 intent_sha256=sha256((folder / "intent.json").read_bytes()).hexdigest(),
                 reference_ids=json.loads((folder / "bound.json").read_bytes()),
@@ -304,12 +352,17 @@ async def _one(
                 download_attempts=attempts,
             )
         )
+        # The pending row keeps the account locked through indexed verification too.
+        ledger.reconcile(receipt.media, run, validate_only=True)
         target.rename(folder / receipt.file)
         indexed = prepared is not None
         _save(
             folder / ("receipt.pending.json" if indexed else "receipt.json"), receipt.model_dump()
         )
         _completed(folder, batch.intent(job), pending=indexed)
+        if not indexed:
+            ledger.finish(image.media_name)
+        return ledger
 
 
 def _validate_job(
@@ -364,6 +417,16 @@ async def run_batch(
     return await _run(batch, root, authorized, index, uploads, restore, False)
 
 
+def _reconcile_finished(batch: Batch, root: Path, pending: list[Job], settings: Settings) -> None:
+    for item in batch.jobs:
+        if item not in pending:
+            folder = root / f"job-{item.key.lower()}"
+            receipt = _completed(folder, batch.intent(item))
+            AccountLedger(
+                settings.home, batch.account_sha256, f"batch:{batch.project}:{item.key.casefold()}"
+            ).reconcile(receipt.media, receipt.run)
+
+
 async def _run(
     batch: Batch,
     root: Path,
@@ -377,16 +440,25 @@ async def _run(
     settings, profile = _profile(batch)
     root = root.resolve()
     pending, media = _preflight(batch, root, authorized, index)
+    _reconcile_finished(batch, root, pending, settings)
     if not pending:
         return 0
     t = Target(batch.account_sha256, str(batch.project))
     _check_pending(index, t, batch, pending, uploads, restore)
+    for item in pending:
+        AccountLedger(
+            settings.home, t.account, f"batch:{batch.project}:{item.key.casefold()}"
+        ).check()
     run = uuid4().hex
     log = root / f"run-{run}"
     log.mkdir(parents=True)
     try:
         async with FlowApiClient(
-            profile, settings=settings, out_dir=log, transport="ui_automation"
+            profile,
+            settings=settings,
+            out_dir=log,
+            transport="ui_automation",
+            visibility=BrowserVisibility.HEADLESS,
         ) as client:
             context = client.page.context
             if context.browser is None:
@@ -459,7 +531,7 @@ async def _generate_indexed(
             raise ValueError("三图映射已变化，请对账")
 
     authorize()
-    await _one(client, batch, job, root, run, pid, media, prepared, authorize)
+    ledger = await _one(client, batch, job, root, run, pid, media, prepared, authorize)
     folder = root / f"job-{job.key.lower()}"
     done = _completed(folder, batch.intent(job), pending=True)
     cloud = FlowCloud(client, t)
@@ -502,6 +574,7 @@ async def _generate_indexed(
 
     # 关联或数据库写入失败时保留待核对回执，重放不得跳过本款。
     (folder / "receipt.pending.json").rename(folder / "receipt.json")
+    ledger.finish(done.media)
 
 
 def _request(
@@ -530,7 +603,7 @@ def _request(
                 chips
                 and (len(chips) != 3 or any(c.get("reference_type") != "media" for c in chips))
             ):
-                raise ValueError("三图挂载不符")
+                raise ValueError("参考图挂载不符")
         else:
             _check_chips(paths, ids, chips)
         _save(folder / "bound.json", ids)
@@ -544,7 +617,7 @@ def _request(
         prompt=job.prompt,
         ref_paths=tuple(paths),
         model=Model(batch.model),
-        aspect=Aspect.LANDSCAPE,
+        aspect=Aspect.PORTRAIT if batch.aspect == "9:16" else Aspect.LANDSCAPE,
         thinking_level=ThinkingLevel.HIGH,
         count=batch.count,
     )

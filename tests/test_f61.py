@@ -56,7 +56,9 @@ def setup(tmp_path, monkeypatch, request):
         i = len(calls)
         assert project_id == data["project"] and req.count == 1
         assert [p.read_bytes() for p in req.ref_paths] == [
-            Path(jobs[i][k]["path"]).read_bytes() for k in ("mannequin", "front", "back")
+            Path(jobs[i][k]["path"]).read_bytes()
+            for k in ("mannequin", "front", "back")
+            + (("bottom_front", "bottom_back") if "bottom_front" in jobs[i] else ())
         ]
         if i:
             assert len(list(root.glob("*/receipt.json"))) == i
@@ -64,7 +66,7 @@ def setup(tmp_path, monkeypatch, request):
         calls.append(req.prompt)
         on_checkpoint(GenerationCheckpoint("submit_attempted"))
         req.on_bound(
-            ("a", "b", "c"),
+            tuple("abcde"[: len(req.ref_paths)]),
             [
                 {"reference_type": "media", "text": f"{p.stem}-abc123de{p.suffix}"}
                 for p in req.ref_paths
@@ -77,7 +79,11 @@ def setup(tmp_path, monkeypatch, request):
 
     async def download(image, path, **kwargs):
         kwargs["on_attempt"]()
-        Image.new("RGB", (160, 90), (int(image.media_name), 0, 0)).save(path, "PNG")
+        Image.new(
+            "RGB",
+            (90, 160) if data.get("aspect") == "9:16" else (160, 90),
+            (int(image.media_name), 0, 0),
+        ).save(path, "PNG")
         return path
 
     client.generate_image.side_effect = generate
@@ -86,6 +92,26 @@ def setup(tmp_path, monkeypatch, request):
     monkeypatch.setattr(f61, "FlowApiClient", factory)
     monkeypatch.setattr(f61.asyncio, "sleep", AsyncMock())
     return SimpleNamespace(**locals())
+
+
+async def test_five_resident(setup):
+    s = setup
+    for j, job in enumerate(s.jobs):
+        for k in ("bottom_front", "bottom_back"):
+            path = s.root.parent / f"{j}-{k}.png"
+            Image.new("RGB", (22, 33), (j, 33, len(k))).save(path)
+            job[k] = dict(path=path, sha256=sha256(path.read_bytes()).hexdigest())
+    s.data["aspect"] = "9:16"
+    b = f61.Batch.model_validate(s.data)
+    assert await f61.run_batch(b, s.root, authorized=2) == 2
+    assert await f61.run_batch(b, s.root) == 0
+    s.factory.assert_called_once()
+    assert s.factory.call_args.kwargs["visibility"].value == "headless"
+    s.client.__aexit__.assert_awaited_once()
+    assert s.client.generate_image.await_args.kwargs["req"].aspect == f61.Aspect.PORTRAIT
+    del s.jobs[0]["bottom_back"]
+    with pytest.raises(ValueError):
+        f61.Batch.model_validate(s.data)
 
 
 async def test_serial(setup):
@@ -404,6 +430,7 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
     async def generate(*, project_id, req, on_checkpoint):
         ids = tuple(r.name for r in req.refs)
         assert not req.ref_paths and all(x in available for x in ids)
+        on_checkpoint(GenerationCheckpoint("submit_attempted"))
         req.on_bound(ids, [])
         req.report("wire", {"ids": ids, "intercepted": False})
         media, workflow = str(uuid4()), str(uuid4())
@@ -621,3 +648,30 @@ def _check_segment_conflicts(root, restored, db):
     with pytest.raises(ValueError, match="对账"):
         restored.remaining(root, db)
     hidden.rename(run)
+
+
+async def test_complete_receipt_repairs_interrupted_ledger(setup, monkeypatch):
+    from gflow_cli.f61_resident import AccountLedger
+
+    s = setup
+    batch = f61.Batch.model_validate(s.data)
+    with monkeypatch.context() as m:
+        m.setattr(AccountLedger, "finish", Mock(side_effect=OSError))
+        with pytest.raises(OSError):
+            await f61.run_batch(batch, s.root, authorized=2)
+    assert await f61.run_batch(batch, s.root, authorized=1) == 1
+    assert s.calls == ["衣服0", "衣服1"]
+
+
+async def test_duplicate_ledger_media_never_published(setup):
+    from gflow_cli.errors import ConfigurationError
+    from gflow_cli.f61_resident import AccountLedger
+
+    batch = f61.Batch.model_validate(setup.data)
+    prior = AccountLedger(get_settings().home, batch.account_sha256, "mcp:prior")
+    prior.begin()
+    prior.finish("0")
+    with pytest.raises(ConfigurationError):
+        await f61.run_batch(batch, setup.root, authorized=2)
+    assert not list(setup.root.glob("*/receipt*.json"))
+    assert prior.blocked()

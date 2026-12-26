@@ -1763,3 +1763,42 @@ def test_a_refused_output_parent_after_generation_asks_to_reconcile_2066(
             tmp_path / "img.png", output_root=tmp_path
         )
     assert (caught.value.charged, caught.value.resolved_next_action()) == ("maybe", "reconcile")
+
+
+@pytest.mark.asyncio
+async def test_batch_stops_when_pending_appears_before_submit(temp_db: DataStore) -> None:
+    from gflow_cli.api.dto import GenerationCheckpoint
+    from gflow_cli.config import get_settings
+    from gflow_cli.f61_resident import AccountLedger
+
+    profile = get_settings().profile_subdir("default")
+    profile.mkdir(parents=True, exist_ok=True)
+    (profile / ".gflow_account").write_text("demo@example.org")
+    repo = QueueRepository(temp_db)
+    task = repo.enqueue_task(
+        task_id="late-pending",
+        profile_name="default",
+        task_type="t2i",
+        payload={"prompt": "landscape", "aspect": "16:9", "count": 3, "project_id": "p"},
+    )
+    client = FakeFlowApiClient()
+    reached = []
+
+    async def batch(*, on_checkpoint, **kwargs):
+        AccountLedger(profile.parent, "demo@example.org", "other").begin()
+        reached.append("checkpoint")
+        on_checkpoint(GenerationCheckpoint("submit_attempted"))
+        reached.append("sent")
+        return []
+
+    client.generate_images_batch.side_effect = batch
+    worker = FlowWorker("default", str(temp_db.path))
+    try:
+        with patch("gflow_cli.worker.daemon.FlowApiClient", return_value=client):
+            with repo.hold_task(task.task_id, claimant="mcp:default") as claimed:
+                assert claimed is not None
+                await worker.run_task(claimed)
+        assert reached == ["checkpoint"]
+        assert repo.get_task("late-pending").status == "failed"
+    finally:
+        worker.close()
