@@ -19,14 +19,14 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, request):
     root = tmp_path / "待验收"
     profile = get_settings().profile_subdir("demo")
     profile.mkdir(parents=True)
     email = "sample@example.org"
     (profile / ".gflow_account").write_text(email)
     jobs = []
-    for i in range(2):
+    for i in range(getattr(request, "param", 2)):
         row = dict(key=f"x{i}", version="1", prompt=f"衣服{i}", prompt_version="2")
         for j, role in enumerate(("mannequin", "front", "back")):
             path = tmp_path / f"{i}-{j}.png"
@@ -363,7 +363,11 @@ async def test_register_conflict_keeps_original_assignment(setup):
     db.close()
 
 
-@pytest.mark.parametrize("mismatch", [False, True, "disabled", "reassigned"])
+@pytest.mark.parametrize(
+    ("setup", "mismatch"),
+    [(2, False), (2, True), (2, "disabled"), (2, "reassigned"), (5, "segmented")],
+    indirect=["setup"],
+)
 async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
     from gflow_cli import f61_cloud as fc
     from gflow_cli.f61_assets import Index, Target
@@ -403,7 +407,7 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
         req.on_bound(ids, [])
         req.report("wire", {"ids": ids, "intercepted": False})
         media, workflow = str(uuid4()), str(uuid4())
-        add(media, workflow, "成图", ids[::-1] if mismatch else ids)
+        add(media, workflow, "成图", ids[::-1] if mismatch is True else ids)
         on_checkpoint(
             GenerationCheckpoint("remote_started", media_ids=(media,), workflow_ids=(workflow,))
         )
@@ -420,6 +424,32 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
         return path
 
     s.client.download_image.side_effect = download
+    if mismatch == "segmented":
+        from gflow_cli.f61_queue import Queue, run_segment
+
+        queue = Queue(approved=batch, held=tuple(f"waiting{i}" for i in range(6)))
+        queue.freeze(s.root)
+        assert await f61.prepare_batch(batch, s.root, db, uploads=15) == 15
+        cloud.upload.reset_mock()
+        assert await run_segment(queue, s.root, db, limit=2) == 2
+        db.close()
+        db = Index(s.tmp_path / "full.db")
+        restored = Queue.load(s.root)
+        assert restored.remaining(s.root, db) == list(batch.jobs[2:])
+        _check_segment_conflicts(s.root, restored, db)
+        assert await run_segment(restored, s.root, db, limit=3) == 3
+        assert [call.kwargs["req"].prompt for call in s.client.generate_image.await_args_list] == [
+            j.prompt for j in batch.jobs
+        ]
+        sessions = s.factory.call_count
+        assert await run_segment(restored, s.root, db) == 0
+        assert s.factory.call_count == sessions
+        cloud.upload.assert_not_awaited()
+        assert s.client.generate_image.await_count == 5
+        assert s.client.download_image.await_count == 5
+        assert all(db.result(t, key) is None for key in queue.held)
+        db.close()
+        return
     if mismatch in ("disabled", "reassigned"):
 
         async def revoke():
@@ -515,3 +545,79 @@ async def test_flow_adapter(setup, monkeypatch):
         async with fc.connect(batch.profile, Target("0" * 64, t.project), s.root):
             pytest.fail()
     db.close()
+
+
+def _check_segment_conflicts(root, restored, db):
+    for change in (
+        "UPDATE uses SET task='X2' WHERE task='x2'",
+        "UPDATE uses SET task='X2' WHERE task='x2' AND slot=1",
+        "UPDATE uses SET task='X0' WHERE task='x0'",
+        "UPDATE tasks SET task='X0' WHERE task='x0'",
+        "UPDATE results SET task='X0' WHERE task='x0'",
+        "UPDATE uses SET status='done' WHERE task='x2' AND slot=1",
+        "UPDATE uses SET slot=3 WHERE task='x2' AND slot=1",
+        "UPDATE uses SET status='prepared' WHERE task='x0' AND slot=1",
+        "UPDATE cloud_assets SET active=0",
+        "DELETE FROM uses WHERE task='x2' AND slot=0",
+        "DELETE FROM tasks WHERE task='x2'",
+        "UPDATE results SET style='other' WHERE task='x0'",
+        "UPDATE results SET color='other' WHERE task='x0'",
+        "UPDATE tasks SET status='pending' WHERE task='x0'",
+        "DELETE FROM uses WHERE task='x0' AND slot=1",
+        "UPDATE results SET receipt='other' WHERE task='x0'",
+    ):
+        db.db.execute(change)
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+        db.db.rollback()
+    wire = root / "job-x0" / "wire.json"
+    saved = wire.read_bytes()
+    for damaged in ('{"ids": [], "intercepted": false}', "null", "{"):
+        wire.write_text(damaged, encoding="utf8")
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    wire.write_bytes(saved)
+
+    path = root / "job-x0" / "receipt.json"
+    pending = path.with_name("receipt.pending.json")
+    pending.write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    pending.unlink()
+    data = path.read_bytes()
+    receipt = json.loads(data)
+    path.write_text(json.dumps({**receipt, "run": "missing"}), encoding="utf8")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    path.write_bytes(data)
+    run = root / ("run-" + receipt["run"])
+    after = run / "after-x0.json"
+    original = after.read_bytes()
+    event = json.loads(original)
+    for changed in (None, {"pid": 99}, {"generation": 1}, {"time": 0}, {"time": 1e20}):
+        after.write_text(json.dumps({**event, **changed}) if changed else "", encoding="utf8")
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    after.write_bytes(original)
+    closed = run / "closed.json"
+    original = closed.read_bytes()
+    for data in (
+        b"",
+        b"{}",
+        b'{"time":1,"generated":0}',
+        b'{"time":1,"generated":1}',
+        b'{"time":1,"generated":true}',
+    ):
+        closed.write_bytes(data)
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    closed.write_bytes(original)
+    paused = run / "paused.json"
+    paused.write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    paused.unlink()
+    hidden = run.rename(root / "missing")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    hidden.rename(run)

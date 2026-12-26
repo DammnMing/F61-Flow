@@ -48,6 +48,18 @@ _GENERATE = {
     "b7qELb",
 }
 _READS = {*STATUS_RPCS, LISTING_RPC, "nzlxg", "UpteDb", "ngNC2", "HTrJv", "uwAyfb", "tRARke"}
+# 两次空白项目页加载均观测到的初始化批次。挂载参考图前关闭该例外。
+_PAGE_LOAD = {
+    "o30O0e",
+    "Yizz8d",
+    "cPZSdc",
+    "KV2T2d",
+    "NfrxTb",
+    "LPzVkd",
+    "qJcgMc",
+    "mrlkwd",
+    "yBhWQ",
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,8 +68,8 @@ class StrictImageRequest(BoundImageRequest):
     authorize: Callable[[], None] | None = None
 
 
-def _permitted_batch(raw: str, ids: set[str], *, probe: bool) -> bool:
-    """只读预览只放行已知查询。正式流程还需支持原有的本地参考图上传。"""
+def _consistent_batch(raw: str, ids: set[str]) -> bool:
+    """检查地址中的操作编号与请求内的每一组操作是否相符。"""
     try:
         (body,) = parse_qs(raw, keep_blank_values=True, errors="strict")["f.req"]
         groups = json.loads(body)
@@ -71,7 +83,7 @@ def _permitted_batch(raw: str, ids: set[str], *, probe: bool) -> bool:
                 if not isinstance(frame, list) or not frame or not isinstance(frame[0], str):
                     return False
                 actual.add(frame[0])
-        return bool(ids and actual == ids and (not probe or actual <= _READS))
+        return bool(ids and actual == ids)
     except (ValueError, TypeError, KeyError, RecursionError):
         return False
 
@@ -80,6 +92,7 @@ class Binding:
     def __init__(self, request: StrictImageRequest, *, probe: bool = False):
         self.req = request
         self.probe = probe
+        self.loading = False
         self.ids: tuple[str, ...] = ()
         self.seen = asyncio.Event()
         self.valid = False
@@ -120,6 +133,15 @@ class Binding:
         except (ValueError, TypeError, KeyError, IndexError, RecursionError):
             return False
 
+    async def _background(self, route: Route, ids: set[str], *, project_host: bool) -> None:
+        loading = self.loading and not self.ids and project_host
+        reads = _READS | _PAGE_LOAD if loading else _READS
+        if not self.probe or ids <= reads:
+            await route.fallback()
+        else:
+            # 预演拒绝未知后台批次，继续等可核验的生成请求，超时则停止。
+            await route.abort("blockedbyclient")
+
     async def route(self, route: Route) -> None:
         r = route.request
         url = urlsplit(r.url)
@@ -131,21 +153,24 @@ class Binding:
             or "batchgenerate" in url.path.lower()
             or "batchasyncgenerate" in url.path.lower()
         )
-        if r.method != "POST" or (
-            not alternate
-            and not ids & _GENERATE
-            and (not batch or _permitted_batch(r.post_data or "", ids, probe=self.probe))
-        ):
+        project_host = url.scheme == "https" and url.hostname == "flow.google.com"
+        if r.method != "POST":
             await route.fallback()
             return
+        if not alternate and not ids & _GENERATE:
+            if not batch:
+                await route.fallback()
+                return
+            if _consistent_batch(r.post_data or "", ids):
+                await self._background(route, ids, project_host=project_host)
+                return
         self.attempts += 1
         try:
             self.valid = (
                 self.attempts == 1
                 and batch
                 and not alternate
-                and url.scheme == "https"
-                and url.hostname == "flow.google.com"
+                and project_host
                 and rpc == [IMAGE_STATUS_SUBMIT_RPC]
                 and self.matches(r.post_data or "")
             )
@@ -260,11 +285,13 @@ async def drive(
     guard = Binding(req, probe=probe)
     try:
         await tab.route("**/*", guard.route)
+        guard.loading = True
         if await comp.ensure_editor(tab, req.project_id) != "classic" or await tab.evaluate(
             "!!navigator.serviceWorker.controller"
         ):
             raise ValueError("编辑器不能安全核验")
         await _blank(tab)
+        guard.loading = False
         await comp.apply_image_settings(tab, req)
         await _blank(tab)
         start = time.monotonic()

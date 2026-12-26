@@ -135,6 +135,72 @@ async def test_probe_only_allows_reads(rpc):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rpc", ["o30O0e", "mrlkwd", "Yizz8d", "jIps6", "unknown"])
+async def test_initial_page_queries_are_scoped(rpc):
+    route = AsyncMock()
+    route.request.method = "POST"
+    route.request.url = "https://flow.google.com/batchexecute?rpcids=" + rpc
+    route.request.post_data = urlencode({"f.req": json.dumps([[[rpc, "[]"]]])})
+    guard = Binding(image_request(["a", "b", "c"]), probe=True)
+    guard.loading = True
+    await guard.route(route)
+    assert route.fallback.await_count == int(rpc in ("o30O0e", "mrlkwd", "Yizz8d"))
+    route.continue_.assert_not_awaited()
+    guard.loading = False
+    route.reset_mock()
+    await guard.route(route)
+    route.abort.assert_awaited_once()
+    route.fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rpc,invalid", [("unknown", False), ("fZytfe", True), ("jIps6", True), ("iFxMud", True)]
+)
+async def test_blocked_background_calls_do_not_fake_a_submit(rpc, invalid):
+    route = AsyncMock()
+    route.request.method = "POST"
+    route.request.url = "https://flow.google.com/batchexecute?rpcids=" + rpc
+    body = "Z9cAtf" if rpc == "iFxMud" else rpc
+    route.request.post_data = urlencode({"f.req": json.dumps([[[body, "[]"]]])})
+    guard = Binding(image_request(["a", "b", "c"]), probe=True)
+    guard.arm(("a", "b", "c"))
+    await guard.route(route)
+    route.abort.assert_awaited_once()
+    route.continue_.assert_not_awaited()
+    route.fallback.assert_not_awaited()
+    assert guard.seen.is_set() == invalid
+    assert guard.attempts == int(invalid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [None, [], [[]], [[[]]], [[[None]]], [[["o30O0e"]], []]])
+async def test_malformed_load_never_falls_through(body):
+    guard = Binding(image_request(["a", "b", "c"]), probe=True)
+    guard.loading = True
+    route = AsyncMock()
+    route.request.method = "POST"
+    route.request.url = "https://flow.google.com/batchexecute?rpcids=o30O0e"
+    route.request.post_data = urlencode({"f.req": json.dumps(body)}) if body is not None else ""
+    await guard.route(route)
+    route.abort.assert_awaited_once()
+    route.fallback.assert_not_awaited()
+    assert guard.attempts == 1 and not guard.valid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,path", [("GET", "/batchexecute"), ("POST", "/log")])
+async def test_non_batch_traffic_does_not_count_as_submission(method, path):
+    guard = Binding(image_request(["a", "b", "c"]), probe=True)
+    route = AsyncMock()
+    route.request.method = method
+    route.request.url = "https://flow.google.com" + path
+    await guard.route(route)
+    route.fallback.assert_awaited_once()
+    assert not guard.attempts
+
+
+@pytest.mark.asyncio
 async def test_status_read_still_allowed():
     route = AsyncMock()
     route.request.method = "POST"
@@ -236,6 +302,56 @@ async def test_guard_closed_before_click(monkeypatch):
     with pytest.raises(ValueError, match="安全"):
         await ui.drive(page, req)
     assert tab.close.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_load_window_closes_before_settings(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from gflow_cli.api.transports import _f61_binding as ui
+    from gflow_cli.api.transports import migrated_composer
+
+    page = AsyncMock()
+    tab = page.context.new_page.return_value
+    tab.evaluate.return_value = False
+    comp = AsyncMock()
+    monkeypatch.setattr(migrated_composer, "MigratedComposer", lambda: comp)
+    monkeypatch.setattr(ui, "_blank", AsyncMock())
+    req = replace(image_request(["a", "b", "c"]), report=Mock())
+
+    async def query(*_):
+        route = AsyncMock()
+        route.request.method = "POST"
+        route.request.url = "https://flow.google.com/batchexecute?rpcids=o30O0e"
+        route.request.post_data = urlencode({"f.req": json.dumps([[["o30O0e", "[]"]]])})
+        await tab.route.await_args.args[1](route)
+        if comp.apply_image_settings.await_count:
+            route.abort.assert_awaited_once()
+        else:
+            route.fallback.assert_awaited_once()
+        return "classic"
+
+    async def click(**_):
+        route = AsyncMock()
+        route.request.method = "POST"
+        route.request.url = "https://flow.google.com/batchexecute?rpcids=Z9cAtf"
+        project = [None] * 5 + [req.project_id]
+        refs = [[ref.name, None, None, None, 1] for ref in req.refs]
+        row = [None, None, refs, 0, 3, req.model.value, None, project, [[[req.prompt]]], None, None]
+        packet = json.dumps([[row], None, project])
+        route.request.post_data = urlencode({"f.req": json.dumps([[["Z9cAtf", packet]]])})
+        await tab.route.await_args.args[1](route)
+        route.abort.assert_awaited_once()
+        route.continue_.assert_not_awaited()
+
+    comp.ensure_editor.side_effect = query
+    comp.apply_image_settings.side_effect = query
+    comp._pre_submit_gate.return_value.click.side_effect = click
+    assert await ui.drive(page, req, mode="mention", probe=True) == []
+    assert [call.args[0] for call in req.report.call_args_list] == ["mount", "wire"]
+    assert req.report.call_args.args[1]["intercepted"]
+    tab.close.assert_awaited_once()
 
 
 @pytest.mark.asyncio
