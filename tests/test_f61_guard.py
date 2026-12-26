@@ -120,6 +120,21 @@ async def test_guard(bad):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rpc", ["fZytfe", "jIps6", "p0UkFb", "SPrCad", "LcEY2c", "NY6MHc", "b7qELb", "maseQ", "unknown"]
+)
+async def test_probe_only_allows_reads(rpc):
+    route = AsyncMock()
+    route.request.method = "POST"
+    route.request.url = "https://flow.google.com/batchexecute?rpcids=" + rpc
+    route.request.post_data = urlencode({"f.req": json.dumps([[[rpc, "[]"]]])})
+    await Binding(image_request(["a", "b", "c"]), probe=True).route(route)
+    route.abort.assert_awaited_once()
+    route.fallback.assert_not_awaited()
+    route.continue_.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_status_read_still_allowed():
     route = AsyncMock()
     route.request.method = "POST"
@@ -265,11 +280,18 @@ async def test_collection_creation_and_archive(monkeypatch, tmp_path):
     loc.press.assert_awaited_once()
     before = entries(frame, t.project)[media]
     cloud.listing.return_value = {media: replace(before, folder=node, lineage=line)}
-    await fc.archive(cloud, before, line)
+
+    def denied():
+        raise ValueError("授权撤销")
+
+    with pytest.raises(ValueError, match="授权撤销"):
+        await fc.archive(cloud, before, line, check=denied)
+    loc.first.drag_to.assert_not_awaited()
+    await fc.archive(cloud, before, line, check=lambda: db.require(t))
     loc.first.drag_to.assert_awaited_once()
     frame[0][1][2][0] = "变更"
     with pytest.raises(ValueError):
-        await fc.archive(cloud, before, line)
+        await fc.archive(cloud, before, line, check=lambda: db.require(t))
     with pytest.raises(ValueError):
         await fc.ensure_path(db, cloud, names, create=True)
     db.close()

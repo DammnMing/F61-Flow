@@ -76,6 +76,10 @@ register_batch(index, batch)
 - 后台由调用方单独启动，按单账号串行执行 `await sync_pending(index, batch.profile, target, private, uploads=0)`。默认只核验，允许上传时传入明确上限。需要按需恢复日常回收副本时指定 `restore=True`。结果不明时核查同步任务和操作记录，不要删库重试。
 - `await prepare_batch(batch, private / "review", index, uploads=0)` 仅准备待生成任务的三图。生成时继续使用同一根目录，调用 `await run_batch(batch, private / "review", index=index, authorized=0)`。上传上限与生成上限各自独立，均默认为零。准备和生成均要求款色已有唯一有效分配。成图关联可用 `index.result(target, job.key)` 查询，验收初始状态为待核样。
 
+### 写入前的授权复查
+
+自定义同步适配器的 `upload`、`move`、`archive` 必须接收并透传关键字参数 `check`。身份核验完成后、调用写入客户端前同步执行 `check()`，失败立即停止。检查覆盖账号和项目授权、素材分配、版本及对应的写入意图或归档依据。已提交给客户端的操作无法靠本地撤权撤回。已有待核对记录时先对账，禁止自动补发。
+
 ## 预览、迁移和集合
 
 在 `async with connect(batch.profile, target, private) as cloud` 中调用下列接口。`connect` 和 `import_receipts` 位于 `gflow_cli.f61_cloud`，`Sync` 位于 `gflow_cli.f61_sync`。

@@ -23,7 +23,7 @@ from gflow_cli.profile_store import is_valid_profile_name, read_account_file
 from gflow_cli.services.catalog_sync import parse_project_contents
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
     from gflow_cli.f61 import Batch, Job
 
@@ -101,18 +101,20 @@ class FlowCloud:
     async def listing(self) -> dict[str, Entry]:
         return entries(await self.frame(), self.target.project)
 
-    async def upload(self, path: Path) -> str:
+    async def upload(self, path: Path, *, check: Callable[[], None]) -> str:
         await self.verify()
+        check()
         ref = await self.client.upload_reference_in_place(self.target.project, path)
         if not ref or not ref.in_project:
             raise ValueError("上传结果未明")
         return ref.name
 
-    async def archive(self, entry: Entry, lineage: Lineage) -> None:
-        await archive(self, entry, lineage)
+    async def archive(self, entry: Entry, lineage: Lineage, *, check: Callable[[], None]) -> None:
+        await archive(self, entry, lineage, check=check)
 
-    async def move(self, entry: Entry, trash: bool) -> None:
+    async def move(self, entry: Entry, trash: bool, *, check: Callable[[], None]) -> None:
         await self.verify()
+        check()
         call = self.client.trash_media if trash else self.client.restore_media
         reply = await call(entry.item, self.target.project)
         if reply["media_id"] != entry.item or reply["status"] != (

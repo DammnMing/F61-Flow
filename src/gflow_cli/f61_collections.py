@@ -9,9 +9,11 @@ from uuid import UUID
 from gflow_cli.api.transports.migrated_composer import MigratedComposer
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from playwright.async_api import Locator, Page
 
-    from gflow_cli.f61_assets import Index
+    from gflow_cli.f61_assets import Index, Target
     from gflow_cli.f61_cloud import FlowCloud
     from gflow_cli.f61_sync import Entry
 
@@ -59,7 +61,9 @@ async def _open(page: Page, project: str, path: Lineage) -> None:
         await row.click(timeout=4000)
 
 
-async def archive(cloud: FlowCloud, e: Entry, lineage: Lineage) -> None:
+async def archive(
+    cloud: FlowCloud, e: Entry, lineage: Lineage, *, check: Callable[[], None]
+) -> None:
     """只允许从根目录移动一张已核实的上传图，重复调用只验证。"""
     from gflow_cli.f61_cloud import entries
 
@@ -92,6 +96,7 @@ async def archive(cloud: FlowCloud, e: Entry, lineage: Lineage) -> None:
         target = _row(tab, node)
         tile = tab.locator(f'img[data-media-id="{UUID(e.media)}"]').first
         await cloud.verify()
+        check()
         await tile.drag_to(target, timeout=5500)
         await _verify_archive(cloud, e, lineage)
     finally:
@@ -111,11 +116,27 @@ async def _verify_archive(cloud: FlowCloud, e: Entry, lineage: Lineage) -> None:
     raise ValueError("归档结果待核对")
 
 
+def _authorize_collection(
+    index: Index, cloud: FlowCloud, t: Target, check: Callable[[], None] | None
+) -> None:
+    if cloud.target != t:
+        raise ValueError("集合目标已变动")
+    index.require(t)
+    if check:
+        check()
+
+
 async def ensure_path(
-    index: Index, cloud: FlowCloud, names: tuple[str, ...], *, create: bool = False
+    index: Index,
+    cloud: FlowCloud,
+    names: tuple[str, ...],
+    *,
+    create: bool = False,
+    check: Callable[[], None] | None = None,
 ) -> Lineage:
     t = cloud.target
-    index.require(t)
+
+    _authorize_collection(index, cloud, t, check)
     if not names or any(not s.strip() or s.strip() != s or not s.isprintable() for s in names):
         raise ValueError("集合路径无效")
     route: Lineage = ()
@@ -139,13 +160,14 @@ async def ensure_path(
                 await _open(tab, t.project, route)
                 await cloud.verify()
                 with index.db:
-                    index.require(t)
+                    _authorize_collection(index, cloud, t, check)
                     index.db.execute("INSERT INTO collections VALUES(?,?,?,?,NULL)", key)
                 await tab.locator(
                     'button.library-action-button:has(mat-icon:text-is("add"))'
                 ).click(timeout=4000)
                 field = tab.locator("input.item-rename-input")
                 await field.fill(name, timeout=4500)
+                _authorize_collection(index, cloud, t, check)
                 await field.press("Enter")
                 for _ in range(5):
                     tree = Tree(await cloud.frame(), t.project)
@@ -198,12 +220,19 @@ async def organize(index: Index, cloud: FlowCloud, media: str, *, create: bool =
     if len(paths) != 1:
         raise ValueError("逻辑目录缺失或不唯一")
     names = paths.pop()
+    allowed = index.write_check(t, h, media=media)
+
+    def check() -> None:
+        allowed()
+        if cloud.target != t or not any(r == copy for r in index.copies(t)):
+            raise ValueError("归档目标已变化")
+
     e = (await cloud.listing())[media]
     if e.item != copy["item"] or not e.upload or e.trash:
         raise ValueError("归档条目冲突")
     if e.folder and tuple(v[1] for v in e.lineage) != names:
         raise ValueError("保留原集合")
-    line = await ensure_path(index, cloud, names, create=create)
+    line = await ensure_path(index, cloud, names, create=create, check=check)
     with index.db:
         index.db.execute("BEGIN IMMEDIATE")
         index.require(t)
@@ -218,7 +247,7 @@ async def organize(index: Index, cloud: FlowCloud, media: str, *, create: bool =
             "INSERT OR REPLACE INTO locations VALUES(?,?,?,?,'filing')",
             (*t, media, json.dumps(line)),
         )
-    await cloud.archive(e, line)
+    await cloud.archive(e, line, check=check)
     with index.db:
         index.db.execute(
             "UPDATE locations SET status='filed' WHERE account=? AND project=? AND media=?",

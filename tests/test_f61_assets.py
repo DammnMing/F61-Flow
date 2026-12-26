@@ -50,7 +50,8 @@ class Cloud:
                 self.pending = None
         return self.rows.copy()
 
-    async def upload(self, path):
+    async def upload(self, path, *, check):
+        check()
         self.calls.append("upload")
         entry = Entry(str(uuid4()), str(uuid4()), f"{path.stem}-a1b2c3d4{path.suffix}")
         self.rows[entry.media] = entry
@@ -58,9 +59,10 @@ class Cloud:
             raise TimeoutError
         return entry.media
 
-    async def move(self, entry, trash):
+    async def move(self, entry, trash, *, check):
         from dataclasses import replace
 
+        check()
         self.calls.append("trash" if trash else "restore")
         self.pending = replace(entry, trash=trash)
 
@@ -76,7 +78,8 @@ async def test_upload_cannot_claim_unrelated_media(data, old):
     if old:
         cloud.rows[manual.media] = manual
 
-    async def wrong_receipt(path):
+    async def wrong_receipt(path, *, check):
+        check()
         cloud.calls.append("upload")
         cloud.rows[manual.media] = manual
         return manual.media
@@ -253,15 +256,16 @@ async def test_original_folder(data):
     m = next(iter(cloud.rows))
     cloud.rows[m] = replace(cloud.rows[m], folder="f", lineage=(("f", "测试"),))
 
-    async def archive(entry, lineage):
+    async def archive(entry, lineage, *, check):
+        check()
         assert entry.media == m and lineage == (("f", "测试"),)
         cloud.rows[m] = replace(entry, folder="f", lineage=lineage)
 
     cloud.archive = archive
     move = cloud.move
 
-    async def reset(e, trash):
-        await move(e, trash)
+    async def reset(e, trash, *, check):
+        await move(e, trash, check=check)
         if not trash:
             cloud.pending = replace(cloud.pending, folder="", lineage=())
 
@@ -287,10 +291,10 @@ async def test_concurrent_claim(data, tmp_path):
     release = asyncio.Event()
     upload = cloud.upload
 
-    async def delayed(path):
+    async def delayed(path, *, check):
         started.set()
         await release.wait()
-        return await upload(path)
+        return await upload(path, check=check)
 
     cloud.upload = delayed
     future = asyncio.create_task(Sync(db, cloud).run(uploads=1))
@@ -528,6 +532,59 @@ async def test_upload_reply_persisted_before_recheck(data):
     assert list((await Sync(db, cloud).inventory()).values()) == ["pending"]
     await Sync(db, cloud).run()
     assert cloud.calls == ["upload"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["upload", "trash", "restore", "rollback"])
+@pytest.mark.parametrize("revoked", ["account", "assignment"])
+async def test_revoke_during_identity_check(data, tmp_path, action, revoked):
+    from unittest.mock import AsyncMock
+
+    from gflow_cli.f61_cloud import FlowCloud
+
+    db, (a, *_), assets = data
+    db.ingest([assets[1]])
+    db.assign("款", "红", a.account)
+    local = Cloud(a)
+    setup = Sync(db, local)
+    h = assets[1].source.sha256
+    if action != "upload":
+        await setup.run(uploads=1)
+        with db.db:
+            db.track(a, h, "extra", "copy", "second", "upload")
+        local.rows["copy"] = Entry("extra", "copy", "second")
+        digest = (await setup.preview())["digest"]
+        if action in ("restore", "rollback"):
+            await setup.apply(digest)
+            if action == "restore":
+                del local.rows[next(m for m in local.rows if m != "copy")]
+
+    def revoke():
+        other = Index(tmp_path / "索引.db")
+        try:
+            if revoked == "account":
+                other.configure(a, enabled=False, authorized=True)
+            else:
+                other.assign("款", "红", None)
+        finally:
+            other.close()
+
+    client = AsyncMock()
+    cloud = FlowCloud(client, a)
+    cloud.listing = local.listing
+    cloud.verify = AsyncMock(side_effect=revoke)
+    sync = Sync(db, cloud)
+    with pytest.raises(ValueError, match="授权|分配"):
+        if action == "rollback":
+            await sync.apply(digest, undo=sync.rollback_preview(digest)["digest"])
+        elif action == "trash":
+            await sync.apply(digest)
+        else:
+            await sync.run(uploads=1, restore=True)
+    cloud.verify.assert_awaited_once()
+    client.upload_reference_in_place.assert_not_awaited()
+    client.trash_media.assert_not_awaited()
+    client.restore_media.assert_not_awaited()
 
 
 @pytest.mark.asyncio

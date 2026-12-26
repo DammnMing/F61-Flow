@@ -329,7 +329,8 @@ async def test_prepare_only(setup, monkeypatch):
     register_batch(db, batch)
     entries = {}
 
-    async def upload(path):
+    async def upload(path, *, check):
+        check()
         e = Entry(str(uuid4()), str(uuid4()), path.name)
         entries[e.media] = e
         return e.media
@@ -389,7 +390,8 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
             [mid, t.project, item, None, None, meta, [[1], None] if refs else [None, [1]]]
         )
 
-    async def upload(path):
+    async def upload(path, *, check):
+        check()
         e = Entry(str(uuid4()), str(uuid4()), path.name)
         available[e.media] = e
         add(e.media, e.item, e.name)
@@ -489,18 +491,23 @@ async def test_flow_adapter(setup, monkeypatch):
     assert await fc.sync_pending(db, batch.profile, t, s.root) == {}
     async with fc.connect(batch.profile, t, s.root) as cloud:
         assert await cloud.listing() == {}
-        assert await cloud.upload(batch.jobs[0].front.path) == "img"
+        db.configure(t, enabled=True, authorized=True)
+
+        def check():
+            db.require(t)
+
+        assert await cloud.upload(batch.jobs[0].front.path, check=check) == "img"
         e = Entry("item", "img", "front")
         s.client.trash_media.return_value = {"media_id": "item", "status": "trashed"}
         s.client.restore_media.return_value = {"media_id": "item", "status": "restored"}
-        await cloud.move(e, True)
-        await cloud.move(e, False)
+        await cloud.move(e, True, check=check)
+        await cloud.move(e, False, check=check)
         s.client.restore_media.return_value = {"media_id": "other", "status": "restored"}
         with pytest.raises(ValueError):
-            await cloud.move(e, False)
+            await cloud.move(e, False, check=check)
         s.client.upload_reference_in_place.return_value = None
         with pytest.raises(ValueError):
-            await cloud.upload(batch.jobs[0].front.path)
+            await cloud.upload(batch.jobs[0].front.path, check=check)
         s.client.page.context.pages = []
         with pytest.raises(ValueError):
             await cloud.verify()

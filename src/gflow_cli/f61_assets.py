@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterable
+    from collections.abc import Callable, Generator, Iterable
 
     from gflow_cli.f61 import Reference
 
@@ -205,6 +205,40 @@ class Index:
             (*t, plan),
         ).fetchone():
             raise ValueError("迁移期间暂停同步")
+
+    def write_check(
+        self, t: Target, h: str, *, media: str = "", plan: str = ""
+    ) -> Callable[[], None]:
+        """保存本次写入的局部授权范围，跨异步等待后重查，不在联网期间锁库。"""
+
+        def wanted() -> list[sqlite3.Row]:
+            return self.db.execute(
+                """SELECT * FROM wanted WHERE account=? AND project=? AND hash=?
+                ORDER BY style,color,role""",
+                (*t, h),
+            ).fetchall()
+
+        original = wanted()
+        # 已确认的迁移清单可以包含不再分配的旧图。
+        if not original and not plan:
+            raise ValueError("素材分配已失效")
+
+        def check() -> None:
+            self.require(t, plan=plan)
+            if original != wanted():
+                raise ValueError("分配或版本已变化")
+            if (
+                media
+                and not self.db.execute(
+                    """SELECT 1 FROM cloud_assets WHERE account=? AND project=? AND hash=?
+                AND media=? AND protected=0""",
+                    (*t, h, media),
+                ).fetchone()
+            ):
+                raise ValueError("映射变化或素材已受保护")
+
+        check()
+        return check
 
     def jobs(self, t: Target) -> list[str]:
         return [

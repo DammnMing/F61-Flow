@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -32,9 +33,11 @@ class Cloud(Protocol):
     @property
     def target(self) -> Target: ...
     async def listing(self) -> dict[str, Entry]: ...
-    async def upload(self, path: Path) -> str: ...
-    async def move(self, entry: Entry, trash: bool) -> None: ...
-    async def archive(self, entry: Entry, lineage: tuple[tuple[str, str], ...]) -> None: ...
+    async def upload(self, path: Path, *, check: Callable[[], None]) -> str: ...
+    async def move(self, entry: Entry, trash: bool, *, check: Callable[[], None]) -> None: ...
+    async def archive(
+        self, entry: Entry, lineage: tuple[tuple[str, str], ...], *, check: Callable[[], None]
+    ) -> None: ...
 
 
 def _check(row: sqlite3.Row, e: Entry) -> None:
@@ -113,7 +116,36 @@ class Sync:
                     (state, *self.t, e.media),
                 )
 
-    async def _settle(self, h: str, rows: dict[str, Entry] | None = None) -> dict[str, Entry]:
+    def _write_guard(self, h: str, oid: int, media: str = "", plan: str = "") -> Callable[[], None]:
+        allowed = self.index.write_check(self.t, h, media=media, plan=plan)
+
+        def check() -> None:
+            self._require(plan)
+            allowed()
+            op = self._pending(h)
+            if not op or op["id"] != oid:
+                raise ValueError("写入意图变化，请对账")
+            if plan:
+                phase = "undoing" if op["action"] == "restore" else "moving"
+                if not self.db.execute(
+                    "SELECT 1 FROM plans WHERE digest=? AND status=?", (plan, phase)
+                ).fetchone():
+                    raise ValueError("清单状态变化")
+                if (
+                    phase == "moving"
+                    and self.db.execute(
+                        """SELECT 1 FROM uses WHERE account=? AND project=? AND media=?
+                    AND status!='done'""",
+                        (*self.t, media),
+                    ).fetchone()
+                ):
+                    raise ValueError("素材仍有依赖")
+
+        return check
+
+    async def _settle(
+        self, h: str, rows: dict[str, Entry] | None = None, *, plan: str = ""
+    ) -> dict[str, Entry]:
         op = self._pending(h)
         if op is None or not op["media"]:
             raise ValueError("上传回执不明，需凭原记录对账")
@@ -129,7 +161,7 @@ class Sync:
                     _check(op, e)
                 if e.upload and e.trash == trash and (trash or e.selectable):
                     if op["action"] == "restore":
-                        e, rows = await self._reposition(op, e, rows)
+                        e, rows = await self._reposition(op, e, rows, plan)
                     self._finish(op, e)
                     return rows
         raise ValueError("项目状态尚未确认，请对账")
@@ -244,10 +276,11 @@ class Sync:
                     raise ValueError("已有其他上传，先对账")
                 self.index.select(self.t, h, None)
                 oid = self._begin(h, "restore" if old else "upload", name, old)
+                check = self._write_guard(h, oid, old.media if old else "")
             if old:
-                await self.cloud.move(old, False)
+                await self.cloud.move(old, False, check=check)
             else:
-                media = await self.cloud.upload(path)
+                media = await self.cloud.upload(path, check=check)
                 if not media or media in existing:
                     raise ValueError("上传回执缺失或指向已有媒体，请对账")
                 with self.db:
@@ -403,7 +436,7 @@ class Sync:
                 self.index.select(self.t, h, ready.media if ready else None)
 
     async def _reposition(
-        self, op: sqlite3.Row, e: Entry, rows: dict[str, Entry]
+        self, op: sqlite3.Row, e: Entry, rows: dict[str, Entry], plan: str
     ) -> tuple[Entry, dict[str, Entry]]:
         loc = self.db.execute(
             "SELECT lineage,status FROM locations WHERE account=? AND project=? AND media=?",
@@ -420,7 +453,8 @@ class Sync:
                         "WHERE account=? AND project=? AND media=?",
                         (*self.t, e.media),
                     )
-                await self.cloud.archive(e, original)
+                check = self._write_guard(op["hash"], op["id"], e.media, plan)
+                await self.cloud.archive(e, original, check=check)
                 rows = await self.cloud.listing()
                 e = rows[op["media"]]
                 _check(op, e)
@@ -467,7 +501,7 @@ class Sync:
         if pending:
             if pending["detail"] != digest:
                 raise ValueError("存在其他未决操作")
-            rows = await self._settle(h, rows)
+            rows = await self._settle(h, rows, plan=digest)
         actions = {
             r[0]
             for r in self.db.execute(
@@ -496,9 +530,10 @@ class Sync:
                 raise ValueError("条目变化")
             if not undo:
                 self._validate_move(plan, r, e, rows, action)
-            self._begin(h, action, digest, e)
-        await self.cloud.move(e, not undo)
-        await self._settle(h)
+            oid = self._begin(h, action, digest, e)
+            check = self._write_guard(h, oid, m, digest)
+        await self.cloud.move(e, not undo, check=check)
+        await self._settle(h, plan=digest)
 
     def _validate_move(
         self, plan: dict[str, Any], r: sqlite3.Row, e: Entry, rows: dict[str, Entry], action: str

@@ -20,6 +20,8 @@ from gflow_cli.api.transports._mc_common import (
     DIRECT_COMMAND_CHANNEL_FRAGMENT,
     IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
+    LISTING_RPC,
+    STATUS_RPCS,
     SUBMIT_RPCS,
 )
 
@@ -32,7 +34,20 @@ if TYPE_CHECKING:
     from gflow_cli.api.transports.migrated_composer import MigratedComposer
 
 _CHIPS = "flow-prompt-box flow-image-ingredient-chip"
-_GENERATE = {*SUBMIT_RPCS, IMAGE_STATUS_SUBMIT_RPC, IMAGE_SUBMIT_RPC}
+# FLOW_WIRE_RPCS.md 中的续写、编辑、放大、图层和 SVG 也会创建内容。
+_GENERATE = {
+    *SUBMIT_RPCS,
+    IMAGE_STATUS_SUBMIT_RPC,
+    IMAGE_SUBMIT_RPC,
+    "fZytfe",
+    "jIps6",
+    "p0UkFb",
+    "SPrCad",
+    "LcEY2c",
+    "NY6MHc",
+    "b7qELb",
+}
+_READS = {*STATUS_RPCS, LISTING_RPC, "nzlxg", "UpteDb", "ngNC2", "HTrJv", "uwAyfb", "tRARke"}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,8 +56,8 @@ class StrictImageRequest(BoundImageRequest):
     authorize: Callable[[], None] | None = None
 
 
-def _read_only_batch(raw: str, ids: set[str]) -> bool:
-    """仅将正文和网址一致、可识别为非生成操作的批次交还页面。"""
+def _permitted_batch(raw: str, ids: set[str], *, probe: bool) -> bool:
+    """只读预览只放行已知查询。正式流程还需支持原有的本地参考图上传。"""
     try:
         (body,) = parse_qs(raw, keep_blank_values=True, errors="strict")["f.req"]
         groups = json.loads(body)
@@ -56,7 +71,7 @@ def _read_only_batch(raw: str, ids: set[str]) -> bool:
                 if not isinstance(frame, list) or not frame or not isinstance(frame[0], str):
                     return False
                 actual.add(frame[0])
-        return bool(ids and actual == ids and not actual & _GENERATE)
+        return bool(ids and actual == ids and (not probe or actual <= _READS))
     except (ValueError, TypeError, KeyError, RecursionError):
         return False
 
@@ -112,12 +127,14 @@ class Binding:
         ids = {i for group in rpc for i in group.split(",")}
         batch = url.path.lower().rstrip("/").endswith("/batchexecute")
         alternate = (
-            DIRECT_COMMAND_CHANNEL_FRAGMENT in url.path or "batchgenerate" in url.path.lower()
+            DIRECT_COMMAND_CHANNEL_FRAGMENT in url.path
+            or "batchgenerate" in url.path.lower()
+            or "batchasyncgenerate" in url.path.lower()
         )
         if r.method != "POST" or (
             not alternate
             and not ids & _GENERATE
-            and (not batch or _read_only_batch(r.post_data or "", ids))
+            and (not batch or _permitted_batch(r.post_data or "", ids, probe=self.probe))
         ):
             await route.fallback()
             return
