@@ -66,6 +66,7 @@ from gflow_cli.errors import (
     is_marked_uncharged,
     outcome_members,
 )
+from gflow_cli.f61_resident import Resident, image_scope
 from gflow_cli.movie_manifest import MovieManifest
 from gflow_cli.observability import exception_message_hash
 from gflow_cli.paths import (
@@ -440,6 +441,8 @@ async def run_counted(job: Awaitable[None]) -> None:
 
 
 class FlowWorker:
+    resident: Resident | None = None
+
     def __init__(self, profile_name: str, db_path: str):
         self.profile_name = profile_name
         self.db_path = Path(db_path)
@@ -480,6 +483,12 @@ class FlowWorker:
 
     async def run_task(self, task: QueueTask) -> None:
         """Run one claimed task and count the browser facts it observed (#1326)."""
+        if self.resident and task.task_type != "i2i":
+            try:
+                await self.resident.close()
+            except BaseException:
+                self.settle_cancelled(task.task_id, only_from=("processing",))
+                raise
         if task.payload.get("provider") == "gemini":
             from gflow_cli.worker.api_image_task import run_api_image_task
 
@@ -647,18 +656,29 @@ class FlowWorker:
                 )
                 _check_image_out_file(task.payload, count, out_dir)
                 try:
-                    async with FlowApiClient(
-                        profile_dir=profile_dir,
-                        visibility=image_visibility(
-                            settings, req, project_id=project_id, transport=transport
+                    async with image_scope(
+                        self.resident,
+                        task,
+                        profile_dir,
+                        project_id,
+                        len(req.ref_paths),
+                        settings,
+                        transport,
+                        out_dir,
+                        observe_checkpoint,
+                        FlowApiClient(
+                            profile_dir=profile_dir,
+                            visibility=image_visibility(
+                                settings, req, project_id=project_id, transport=transport
+                            ),
+                            transport=transport,
+                            out_dir=out_dir,
+                            # Reuse the cached settings: a bare Settings() in the client
+                            # would re-read .env files live per task and could disagree
+                            # with the task parameters derived from get_settings().
+                            settings=settings,
                         ),
-                        transport=transport,
-                        out_dir=out_dir,
-                        # Reuse the cached settings: a bare Settings() in the client
-                        # would re-read .env files live per task and could disagree
-                        # with the task parameters derived from get_settings().
-                        settings=settings,
-                    ) as client:
+                    ) as (client, track):
                         # `project_name` is the key both producers write (mcp/tools.py and
                         # the CLI); this read was `project_title`, which nothing has ever
                         # written, so every agent-supplied name was silently dropped (#628).
@@ -690,7 +710,7 @@ class FlowWorker:
                                 img = await client.generate_image(
                                     project_id=project_flow_id,
                                     req=request,
-                                    on_checkpoint=observe_checkpoint,
+                                    on_checkpoint=track,
                                 )
                                 return [img]
                             return await client.generate_images_batch(

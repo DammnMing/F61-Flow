@@ -100,18 +100,30 @@ class Binding:
         self.names = tuple(r.display_name for r in request.refs)
 
     def arm(self, ids: tuple[str, ...]) -> None:
-        if self.attempts or len(set(ids)) != 3 or len(ids) != 3 or not all(ids):
-            raise ValueError("异常提交或三图不完整")
+        expected = len(self.req.refs) + len(self.req.ref_paths) or 3
+        if (
+            self.attempts
+            or expected not in (3, 5)
+            or len(set(ids)) != expected
+            or len(ids) != expected
+            or not all(ids)
+        ):
+            raise ValueError("异常提交或参考图不完整")
         self.ids = ids
 
     def _prompt(self, value: Any) -> bool:
         if value == [[[self.req.prompt]]]:
             return True
-        if len(self.names) != 3:
+        if not self.names or len(self.names) != len(self.ids):
             return False
         parts: list[Any] = []
         for i, (media, name) in enumerate(zip(self.ids, self.names, strict=True)):
-            parts.extend([[None, [[media, name]]], ["  " + (self.req.prompt if i == 2 else "")]])
+            parts.extend(
+                [
+                    [None, [[media, name]]],
+                    ["  " + (self.req.prompt if i == len(self.ids) - 1 else "")],
+                ]
+            )
         return value == [parts]
 
     def matches(self, raw: str) -> bool:

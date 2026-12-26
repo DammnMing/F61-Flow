@@ -64,6 +64,7 @@ from gflow_cli.errors import (
     is_retryable,
     outcome_members,
 )
+from gflow_cli.f61_resident import ProfileLock, cohort
 from gflow_cli.mcp.auth_status_errors import auth_status_error
 from gflow_cli.mcp.envelope_status import outcome_of
 from gflow_cli.mcp.generation_params import BrowserVisibilityParam, VideoPayloadInputs
@@ -164,15 +165,13 @@ _profile_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, a
 def _profile_lock(profile: str) -> asyncio.Lock:
     """Serialize this server's browser work on one profile (#862).
 
-    Tool calls run in the server's own process, and a second same-process lease on a
-    profile fails fast by design (waiting on yourself would deadlock), so two calls
-    arriving together — a client retry, two agents on one server — must queue here.
+    Queue calls here because the same-process profile lease fails fast.
     Different profiles still run concurrently. Held per loop — weakly, so a finished
     loop takes its locks with it — because an `asyncio.Lock` belongs to the loop that
     first contends it, and a loop id can be reused once that loop is gone.
     """
     locks = _profile_locks.setdefault(asyncio.get_running_loop(), {})
-    return locks.setdefault(profile, asyncio.Lock())
+    return locks.setdefault(profile, ProfileLock())
 
 
 def _rate_limited_envelope() -> dict[str, Any]:
@@ -439,13 +438,11 @@ def _enqueue_generation_task(
 async def _execute_claimed(profile: str, task_id: str, db_path: Path) -> None:
     """Claim exactly ``task_id`` and run it on this profile, one browser job at a time.
 
-    Claiming by id, never ``hold_next_pending``, is what keeps rows queued by older
-    releases (whose ``wait=false`` ran nothing) from starting to bill (#1097). A None
-    claim = invalid payload failed at claim time (no browser) or already taken; the
-    read-back reports it.
+    Claim only this id. Older wait=false rows must not start billing (#1097).
     """
-    async with _profile_lock(profile):
+    async with cohort(_profile_lock(profile)) as group:
         worker = FlowWorker(profile_name=profile, db_path=str(db_path))
+        worker.resident = group
         try:
             with worker.repo.hold_task(task_id, claimant=f"mcp:{profile}") as claimed:
                 if claimed is not None:

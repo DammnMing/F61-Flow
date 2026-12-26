@@ -236,7 +236,10 @@ def import_receipts(
                 or record["route"] != "ui"
                 or remote["media_ids"] != [media]
                 or remote["workflow_ids"] != [workflow]
-                or any(record[k] != v for k, v in _inspect(folder / record["file"]).items())
+                or any(
+                    record[k] != v
+                    for k, v in _inspect(folder / record["file"], batch.aspect).items()
+                )
             ):
                 raise ValueError("旧回执异常")
         else:

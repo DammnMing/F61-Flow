@@ -413,8 +413,9 @@ async def test_collection_creation_and_archive(monkeypatch, tmp_path):
     db.close()
 
 
-def test_rich_prompt():
-    req = image_request(["甲", "乙", "丙"])
+@pytest.mark.parametrize("names", [list("甲乙丙"), list("甲乙丙丁戊")])
+def test_rich_prompt(names):
+    req = image_request(names)
     guard = Binding(req)
     ids = tuple(r.name for r in req.refs)
     guard.arm(ids)

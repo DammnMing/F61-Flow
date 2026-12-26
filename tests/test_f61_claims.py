@@ -112,7 +112,7 @@ async def test_interrupted_submit_can_be_reconciled_once(q, tmp_path):
     assert await q.execute("two", B, submit=submit, download=download) == "duplicate"
     assert (
         await q.execute("three", A, submit=AsyncMock(return_value="other"), download=download)
-        == "done"
+        == "busy"
     )
     download.reset_mock()
 
@@ -125,6 +125,10 @@ async def test_interrupted_submit_can_be_reconciled_once(q, tmp_path):
     assert await q.execute("two", B, submit=submit, download=download) == "duplicate"
     download.assert_awaited_once_with("one", A, "m")
     assert q.result("one") == b"image"
+    assert (
+        await q.execute("three", A, submit=AsyncMock(return_value="other"), download=download)
+        == "done"
+    )
     assert len(receipts) == 1
     with sqlite3.connect(tmp_path / "queue.db") as db:
         db.execute("UPDATE claims SET image=? WHERE task='one'", (b"changed",))
@@ -314,10 +318,9 @@ async def test_timeout_holds_lease_until_worker_stops(q, tmp_path, phase):
     download.assert_not_awaited()
     if phase in ("download", "recover"):
         assert q.result("one") == b"result"
-    assert (
-        await q.execute("three", A, submit=AsyncMock(return_value="after"), download=download)
-        == "done"
-    )
+    assert await q.execute(
+        "three", A, submit=AsyncMock(return_value="after"), download=download
+    ) == ("busy" if phase in ("submit", "verify") else "done")
 
 
 async def test_recheck_owner_after_verification(q, tmp_path):
@@ -338,3 +341,19 @@ async def test_recheck_owner_after_verification(q, tmp_path):
     with pytest.raises(ValueError):
         await q.recover("one", A, verify=verify, download=download)
     download.assert_not_awaited()
+
+
+async def test_unresolved_account_after_restart(q, tmp_path):
+    with pytest.raises(TimeoutError):
+        await q.execute("one", A, submit=AsyncMock(side_effect=TimeoutError), download=AsyncMock())
+    reopened = ClaimQueue(tmp_path / "queue.db")
+    submit = AsyncMock(return_value="new")
+    download = AsyncMock(return_value=b"ok")
+    assert await reopened.execute("three", A, submit=submit, download=download) == "busy"
+    submit.assert_not_awaited()
+    assert (
+        await reopened.recover("one", A, verify=AsyncMock(return_value=None), download=download)
+        == "manual"
+    )
+    assert await reopened.execute("three", A, submit=submit, download=download) == "busy"
+    assert await reopened.execute("three", B, submit=submit, download=download) == "done"
