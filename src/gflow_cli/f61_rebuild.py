@@ -66,21 +66,24 @@ def rebuild(
             idx.configure(t, enabled=True, authorized=True)
         with idx.transaction():
             idx.ingest(assets)
-            pairs = idx.db.execute("""SELECT DISTINCT c.style,c.color,a.account,a.style
-                FROM current_files c LEFT JOIN assignments a USING(style,color) WHERE role!='common'
-                ORDER BY c.style,c.color""").fetchall()
-            for style, color, previous, assigned in pairs:
-                # 已明确撤销或冲突冻结的归属，只能由原分配接口人工解除。
-                if assigned is not None and previous is None:
+            # 证据和图片可分批到达。未提交新证据的款色沿用既有分配。
+            for key, candidates in sorted(owners.items()):
+                style, color = key
+                if not style.strip() or not color.strip():
+                    raise ValueError("归属款色不能为空")
+                assigned = idx.db.execute(
+                    "SELECT account FROM assignments WHERE style=? AND color=?", key
+                ).fetchone()
+                previous = assigned[0] if assigned else None
+                if assigned and previous is None:
                     continue
-                key = style, color
-                evidence = set(owners.get(key, (previous,) if previous else ()))
-                if previous and evidence and previous not in evidence:
+                evidence = set(candidates)
+                if previous and evidence:
                     evidence.add(previous)
                 account = next(iter(evidence)) if len(evidence) == 1 else None
                 if account not in active and account != previous:
                     account = None
-                if account != previous or (key in owners and assigned is None):
+                if account != previous or assigned is None:
                     idx.assign(style, color, account)
             # 暂停后重新启用时，旧意图仍需对账，不能被重新排为待上传。
             idx.db.execute("""UPDATE sync_jobs SET status='pending' WHERE status='queued'
@@ -137,13 +140,7 @@ def _audit(
     idx: Index, snap: _Snapshot, plan: dict[str, str], records: list[sqlite3.Row]
 ) -> tuple[set[str], dict[str, str]]:
     issues: dict[str, str] = {}
-    frozen = {
-        r[0]
-        for r in idx.db.execute("""SELECT DISTINCT hash FROM catalog
-        LEFT JOIN assignments USING(style,color) LEFT JOIN accounts USING(account)
-        WHERE role!='common' AND (account IS NULL OR enabled IS NOT 1
-        OR authorized IS NOT 1)""")
-    }
+    frozen: set[str] = set()
     filing = {
         r[0]
         for r in idx.db.execute(
@@ -177,6 +174,14 @@ def _audit(
             frozen.add(h)
         if h in plan and h in frozen and plan[h] != "pending":
             plan[h] = "conflict"
+    # 未决归属只保护历史副本，不阻断其他已授权用途对同一内容的复用。
+    frozen.update(
+        r[0]
+        for r in idx.db.execute("""SELECT DISTINCT hash FROM catalog
+        LEFT JOIN assignments USING(style,color) LEFT JOIN accounts USING(account)
+        WHERE role!='common' AND (account IS NULL OR enabled IS NOT 1
+        OR authorized IS NOT 1)""")
+    )
     return frozen, issues
 
 

@@ -232,3 +232,38 @@ async def test_in_progress_report_only(files, phase):
         assert not report.cleanup and not report.plan
         assert report.exclude == {"m": phase}
         assert dump(idx) == before
+
+
+@pytest.mark.parametrize("candidates", [set(), {"?"}, {A.account, B.account}])
+def test_evidence_before_files_is_sticky(files, candidates):
+    with rebuild(SCOPE, [], {KEY: candidates}) as first:
+        with rebuild(SCOPE, files, {KEY: {B.account}}, base=first) as later:
+            assert later.unassigned() == [KEY]
+            assert later.jobs(B) == [files[0].source.sha256]
+
+
+@pytest.mark.parametrize("new_version", [True, False])
+async def test_shared_bytes_do_not_transfer_another_accounts_pause(files, new_version):
+    front = files[1]
+    other = replace(front, style="另一款")
+    batch = [front, other]
+    if new_version:
+        batch.append(replace(other, source=files[2].source, revision=2, version="v2"))
+    scope = replace(SCOPE, paused_accounts=frozenset({B.account, C.account}))
+    with rebuild(SCOPE, batch, {**OWN, (other.style, other.color): {B.account}}) as base:
+        h = front.source.sha256
+        with base.transaction():
+            base.track(A, h, "i", "m", "", "receipt")
+            base.select(A, h, "m")
+        with rebuild(scope, [], {}, base=base) as idx:
+            report = await inspect_target(scope, idx, A, {"m": Entry("i", "m", "")})
+            assert report.plan == {h: "ready"}
+            assert not report.issues
+            assert not idx.jobs(B)
+
+
+def test_valid_early_assignment_and_invalid_key(files):
+    with rebuild(SCOPE, [], OWN) as early, rebuild(SCOPE, files, {}, base=early) as idx:
+        assert len(idx.jobs(A)) == 3
+    with pytest.raises(ValueError, match="款色"), rebuild(SCOPE, [], {("", "红"): {B.account}}):
+        pass
