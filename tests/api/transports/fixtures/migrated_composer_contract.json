@@ -5,12 +5,12 @@
     "_agent_chip_pressed": "staticmethod (page: 'Page') -> 'bool | None' sha=60e3ae808586a483",
     "_apply_duration_setting": "function (self, page: 'Page', pane: 'Locator', request: 'GenerateVideoRequest', model: 'VideoModel | None') -> 'None' sha=33db111dce5922ea",
     "_apply_video_mode": "function (self, page: 'Page', pane: 'Locator', request: 'GenerateVideoRequest', *, direct_chip: 'bool') -> 'None' sha=c91b73fec46de679",
+    "_await_image_ready": "function (self, page: 'Page', submit: 'Locator', request: 'GenerateImageRequest', refs: 'tuple[str, ...]') -> 'None' sha=5ad592bcdd443032",
     "_await_submit_enabled": "function (self, page: 'Page', submit: 'Locator', *, disabled: 'str', missing: 'str | None' = None) -> 'None' sha=c8455c449ec81621",
     "_await_terminal": "staticmethod (terminal: 'asyncio.Future[GenerationRecord]', done_no_url: 'asyncio.Future[GenerationRecord]', *, deadline: 'float', workflow_id: 'str') -> 'GenerationRecord' sha=642d4de89265d90e",
     "_blocking_overlays": "function (self, page: 'Page') -> 'Any' sha=56ec56281dbc1228",
     "_caret_to_end": "function (self, page: 'Page', *, composer: 'str' = \"[contenteditable='true']\", chip: 'str' = '.mention-chip') -> 'list[dict[str, str]]' sha=937e471ae93de906",
     "_click": "function (self, page: 'Page', locator: 'Any', *, named: 'str', timeout: 'int') -> 'None' sha=63db874898eccf2c",
-    "_click_image": "function (self, page: 'Page', submit: 'Locator', request: 'GenerateImageRequest', refs: 'tuple[str, ...]') -> 'None' sha=529f3de99946b214",
     "_close_agent_panel": "staticmethod (page: 'Page') -> 'tuple[bool, Exception | None]' sha=3c352bcc2a505927",
     "_close_pane": "function (self, page: 'Page', *, strict: 'bool' = True) -> 'None' sha=0d956b40eaae8be7",
     "_commit_requested_upload": "staticmethod (page: 'Page', name: 'str') -> 'tuple[list[str], _Enter]' sha=99495cc2e4555f3f",
@@ -65,7 +65,7 @@
     "send_prompt": "function (self, page: 'Page', prompt: 'str', *, append: 'bool' = False, selector: 'str' = \"[contenteditable='true']\") -> 'None' sha=a1a9f249bdd3ac6c",
     "submit_and_observe": "function (self, page: 'Page', *, poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', expect_media_id: 'str | None' = None, expect_end_media_id: 'str | None' = None, expect_reference_ids: 'tuple[str, ...]' = (), submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, adopt_ids: 'tuple[str, ...]' = (), adopt_prompt: 'str | None' = None, adopt_edit_of: 'str | None' = None, expect_prompt: 'str | None' = None, before_click: 'Callable[[], None] | None' = None) -> 'GenerationRecord' sha=f7a59058052805c9",
     "submit_and_observe_many": "function (self, page: 'Page', *, expected_count: 'int', poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, entry_counter: 'Callable[[Sequence[str], str], int] | None' = None, adopt_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GenerationRecord]' sha=dd9b485629bc0b39",
-    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GeneratedImage]' sha=cd85198b2ff6ac7f",
+    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GeneratedImage]' sha=39758ff83cb3eda6",
     "upload": "function (self, page: 'Page', project_id: 'str', image_path: 'Path') -> 'tuple[str, str]' sha=f33460601b0af4b8"
   },
   "module_names": {

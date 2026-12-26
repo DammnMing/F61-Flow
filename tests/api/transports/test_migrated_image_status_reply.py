@@ -23,6 +23,7 @@ from gflow_cli.api.transports.migrated_composer import MigratedComposer
 from gflow_cli.errors import (
     ModelQuotaReachedError,
     TransportTimeoutError,
+    UiSelectorDriftError,
     WafRejectionError,
     WireFormatError,
 )
@@ -567,3 +568,40 @@ async def test_bound_image_requires_its_project_and_submit_evidence(
         with pytest.raises(TransportTimeoutError):
             await MigratedComposer().submit_images_and_observe(page, request)
     assert seen == [()]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_bound_status_in_same_batch_needs_independent_submit_evidence(
+    short_budget: None, confirmed: bool
+) -> None:
+    submit = [PROJECT, WORKFLOW] if confirmed else [PROJECT]
+    frames = [
+        ["wrb.fr", "Z9cAtf", json.dumps([[submit, 1]])],
+        ["wrb.fr", "iFxMud", json.dumps(FIXTURE["ifx_done"])],
+    ]
+    page = _page((_batch_url("Z9cAtf,iFxMud"), ")]}'\n\n10\n" + json.dumps(frames) + "\n"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+    run = MigratedComposer().submit_images_and_observe(page, request)
+    if confirmed:
+        assert [image.media_name for image in await run] == [MEDIA]
+    else:
+        with pytest.raises(TransportTimeoutError):
+            await run
+
+
+async def test_bound_chip_read_keeps_the_pre_click_submit_watch(
+    monkeypatch: pytest.MonkeyPatch, short_budget: None
+) -> None:
+    page = _page(_status("z9_submitted", "Z9cAtf"), _status("ifx_done"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+
+    async def read_chips(self: Any, target: FakePage) -> list[dict[str, str]]:
+        target._fire_request(_batch_url("Z9cAtf"))
+        return [{"reference_type": "media", "text": name} for name in ("a", "b", "c")]
+
+    monkeypatch.setattr(MigratedComposer, "read_chips", read_chips)
+    with SubmitWatch(page) as watch, pytest.raises(UiSelectorDriftError, match="did not click"):
+        await MigratedComposer().submit_images_and_observe(
+            page, request, before_click=lambda: watch.close_before_click(direct_command=False)
+        )
+    assert page.dom.submit_clicked == 0

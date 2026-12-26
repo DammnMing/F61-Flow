@@ -736,6 +736,17 @@ class _StatusWire:
                 WireFormatError(detail=problem, route=f"batchexecute:{IMAGE_STATUS_SUBMIT_RPC}"),
             )
 
+    def _submitted_ids(self, text: str) -> list[str]:
+        if not isinstance(self.request, BoundImageRequest):
+            return _UUID_RE.findall(text)
+        # A poll bundled with the submit cannot supply its own proof of ownership.
+        return [
+            identifier
+            for rpcid, payload in parse_frames(text)
+            if rpcid in _IMAGE_SUBMIT_WIRE_RPCS
+            for identifier in _UUID_RE.findall(json.dumps(payload))
+        ]
+
     def _is_this_runs(self, record: _StatusRecord) -> bool:
         image = record.image
         if image.media_name in self.known:
@@ -801,7 +812,7 @@ class _StatusWire:
                 self.body_lost.set_result(None)
             return  # an unreadable poll: a later status reply carries the image again
         is_submit = is_submit_rpc and not _refuses_submit(text)
-        self._take(records, _UUID_RE.findall(text) if is_submit else None)
+        self._take(records, self._submitted_ids(text) if is_submit else None)
         if len(self.images) >= self.request.count and not result.done():
             log.info("migrated.image_from_status_reply", count=len(self.images))
             images = list(self.images.values())
@@ -1143,12 +1154,14 @@ class SubmitObserveMixin(MentionMixin):
             await self._verify_submit_target(page, submit)
             return submit
 
-    async def _click_image(
+    async def _await_image_ready(
         self, page: Page, submit: Locator, request: GenerateImageRequest, refs: tuple[str, ...]
     ) -> None:
+        await self._await_submit_enabled(
+            page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
+        )
         if isinstance(request, BoundImageRequest):
             request.on_bound(refs, await self.read_chips(page))
-        await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
 
     async def submit_images_and_observe(
         self,
@@ -1267,14 +1280,13 @@ class SubmitObserveMixin(MentionMixin):
         try:
             if guarded:
                 await page.route(_is_image_submit, guard)
-            await self._await_submit_enabled(
-                page, submit, disabled="migrated host: image submit stayed disabled (host=migrated)"
-            )
+            # Keep the pre-click submit watch active across the asynchronous chip read.
+            await self._await_image_ready(page, submit, request, reference_ids)
             # #1761: from here on, Flow may have accepted the submit.
             async with _closed_or_composer_error(
                 page, before_click, watch=request.count == 1
             ) as closed:
-                await self._click_image(page, submit, request, reference_ids)
+                await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
                 await _wait_for_outcome(
                     {result, body_lost, closed}, route_error, submit_left, IMAGE_REPLY_BUDGET_S
                 )
