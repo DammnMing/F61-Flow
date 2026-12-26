@@ -23,16 +23,21 @@ def plan(e2e_profile_dir: Path) -> tuple[Batch, Path]:
     batch = Batch.model_validate_json(path.read_bytes())
     if len(batch.jobs) != 10 or e2e_profile_dir.name != f"profile_{batch.profile}":
         pytest.fail("验收数量或账号不符")
-    return batch, path.parent / "待验收"
+    root = path.parent / "待验收"
+    if root.exists():
+        pytest.fail("验收目录已存在，请先核对历史任务，禁止重复提交")
+    return batch, root
 
 
 @when("在同一项目逐款生成一张")
 def generate(plan: tuple[Batch, Path]) -> None:
     batch, root = plan
-    assert asyncio.run(run_batch(batch, root, authorized=10)) == 10
+    created = asyncio.run(run_batch(batch, root, authorized=10))
+    assert created == 10
 
 
 @then("十份回执和成图通过离线复查且不会重发")
 def verify(plan: tuple[Batch, Path]) -> None:
     batch, root = plan
-    assert asyncio.run(run_batch(batch, root, authorized=0)) == 0
+    created = asyncio.run(run_batch(batch, root, authorized=0))
+    assert created == 0

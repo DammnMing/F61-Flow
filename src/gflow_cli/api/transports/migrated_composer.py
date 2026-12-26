@@ -273,9 +273,6 @@ from gflow_cli.api.transports._mc_common import (
     _first_uuid as _first_uuid,
 )
 from gflow_cli.api.transports._mc_common import (
-    _guard_image_submit as _guard_image_submit,
-)
-from gflow_cli.api.transports._mc_common import (
     _i2v_body_problem as _i2v_body_problem,
 )
 from gflow_cli.api.transports._mc_common import (
@@ -348,6 +345,7 @@ from gflow_cli.api.transports._mc_common import (
 from gflow_cli.api.transports._mc_direct_command import is_direct_command_surface
 from gflow_cli.api.transports._mc_page_guards import goto_migrated, mark_home_walkthrough_seen
 from gflow_cli.api.transports._mc_submit_observe import SubmitObserveMixin
+from gflow_cli.api.transports._mc_submit_observe import _guard_image_submit as _guard_image_submit
 from gflow_cli.api.transports.batchexecute import GenerationRecord
 from gflow_cli.api.video import (
     GenerateVideoRequest,

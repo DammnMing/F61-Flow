@@ -725,3 +725,24 @@ async def test_references_are_refused_when_the_agent_only_composer_stays(
     with pytest.raises(FlowHostMigratedError):
         await mc.run_images(page, _i2i_request(tmp_path), project_id="p1")
     assert page.reload.await_count == mc.AGENT_ONLY_RELOADS
+
+
+def test_bound_submit_requires_single_entry_and_ordered_media() -> None:
+    from gflow_cli.api.transports._mc_common import _parse_image_body
+
+    ids = (REFERENCE, MEDIA)
+    assert _parse_image_body(submit_body(media=ids), ordered=ids)
+    assert _parse_image_body(submit_body(media=ids[::-1]), ordered=ids) is None
+    assert _parse_image_body(submit_body(media=(*ids, MEDIA)), ordered=ids) is None
+
+
+@pytest.mark.anyio
+async def test_order_guard_stops_a_swapped_pair_before_send() -> None:
+    from gflow_cli.api.transports.migrated_composer import _guard_image_submit
+
+    route = AsyncMock()
+    request = MagicMock(post_data=submit_body(media=(MEDIA, REFERENCE)))
+    problem = await _guard_image_submit(route, request, (REFERENCE, MEDIA), None, ordered=True)
+    assert problem and "order" in problem
+    route.abort.assert_awaited_once()
+    route.continue_.assert_not_awaited()

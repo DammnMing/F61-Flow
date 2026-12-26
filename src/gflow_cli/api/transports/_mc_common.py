@@ -907,9 +907,12 @@ async def _recover_images(
     Exactly ``request.count`` new tiles, unchanged across a settle read, is the only
     answer: more cannot be told apart from another run's, and without a readable
     before-picture every old tile would look new, so both stay "outcome unknown"."""
+    from gflow_cli.api.image import BoundImageRequest
     from gflow_cli.api.transports import agent_only_composer as agent  # noqa: PLC0415 - cycle
 
     lost = f"migrated host: the {IMAGE_SUBMIT_RPC} submit reply arrived but its body was unreadable"
+    if isinstance(request, BoundImageRequest):
+        raise _outcome_unknown("Image submit reply unreadable. Reconcile before resubmitting.")
     if baseline is None:
         raise _outcome_unknown(f"{lost}, and the grid of {safe_page_url(page.url)} was unreadable")
     deadline = time.monotonic() + IMAGE_RECOVERY_S
@@ -1278,7 +1281,9 @@ def _r2v_body_problem(
     return None
 
 
-def _parse_image_body(body: str) -> tuple[set[str], set[str], list[str]] | None:
+def _parse_image_body(
+    body: str, *, ordered: tuple[str, ...] | None = None
+) -> tuple[set[str], set[str], list[str]] | None:
     """Decode ``ogiZ0b`` ``f.req`` frames into ``(media_ids, entity_ids, models)``."""
     start = body.find("f.req=")
     if start < 0:
@@ -1296,7 +1301,14 @@ def _parse_image_body(body: str) -> tuple[set[str], set[str], list[str]] | None:
         models: list[str] = []
         for frame in frames:
             inner = _as_list_any(json.loads(str(_as_list_any(frame)[1])))
-            for entry in _as_list_any(inner[1]):
+            entries = _as_list_any(inner[1])
+            if ordered is not None:
+                if len(frames) != 1 or len(entries) != 1:
+                    return None
+                refs = _as_list_any(_as_list_any(entries[0])[2])
+                if tuple(_as_list_any(ref)[0] for ref in refs) != ordered:
+                    return None
+            for entry in entries:
                 _read_image_entry(_as_list_any(entry), media, entities, models)
     except (ValueError, IndexError, TypeError):
         return None
@@ -1422,32 +1434,6 @@ def _submit_body_problem(
         return _i2v_body_problem(
             body, rpcid, expect_media_id, end_media_id=expect_end_media_id, prompt=prompt
         )
-    return None
-
-
-async def _guard_image_submit(
-    route: Any,
-    request: Any,
-    reference_ids: tuple[str, ...],
-    model: ImageModel | None,
-    entity_ids: tuple[str, ...] = (),
-    *,
-    on_judged: Callable[[str | None], None] | None = None,
-) -> str | None:
-    """Abort an ``ogiZ0b`` submit that does not carry its references, before Flow acts.
-
-    The observer path (``_image_body_problem`` in ``on_request``) only refuses to *report*
-    such a run: by then Flow has generated it, spent quota and added an image (#913,
-    SCENARIO #15). Returns the problem when aborted, ``None`` when let through.
-    ``on_judged(problem)`` runs before the route is settled (#1518).
-    """
-    problem = _image_body_problem(request_body(request), reference_ids, model, entity_ids)
-    if on_judged is not None:
-        on_judged(problem)
-    if problem is not None:
-        await route.abort()
-        return problem
-    await route.continue_()
     return None
 
 

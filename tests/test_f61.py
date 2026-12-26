@@ -43,7 +43,12 @@ def setup(tmp_path, monkeypatch):
     cdp = AsyncMock()
     cdp.send.return_value = {"processInfo": [{"id": 42, "type": "browser"}]}
     client = AsyncMock(relaunch_generation=0)
-    client._context.browser.new_browser_cdp_session.return_value = cdp
+    client.page.context.browser.new_browser_cdp_session.return_value = cdp
+    label = AsyncMock()
+    label.count.return_value = 1
+    label.get_attribute.return_value = email
+    page = SimpleNamespace(url="https://flow.google.com/", locator=Mock(return_value=label))
+    client.page.context.pages = [page]
     client.__aenter__.return_value = client
     client.get_credits.return_value = SimpleNamespace(credits=123)
 
@@ -58,12 +63,20 @@ def setup(tmp_path, monkeypatch):
         assert len(list(root.glob("*/intent.json"))) == i + 1
         calls.append(req.prompt)
         on_checkpoint(GenerationCheckpoint("submit_attempted"))
+        req.on_bound(
+            ("a", "b", "c"),
+            [
+                {"reference_type": "media", "text": f"{p.stem}-abc123de{p.suffix}"}
+                for p in req.ref_paths
+            ],
+        )
         on_checkpoint(
             GenerationCheckpoint("remote_started", media_ids=(str(i),), workflow_ids=("w",))
         )
         return GeneratedImage(str(i), "w", 1, req.prompt, None, "", "private", (160, 90))
 
     async def download(image, path, **kwargs):
+        kwargs["on_attempt"]()
         Image.new("RGB", (160, 90), (int(image.media_name), 0, 0)).save(path, "PNG")
         return path
 
@@ -205,7 +218,7 @@ async def test_pause(setup, issue):
     if issue == "relaunch":
         s.client.relaunch_generation = 1
     if issue == "disconnect":
-        s.client._context.browser = None
+        s.client.page.context.browser = None
 
     async def fail(**kwargs):
         if issue == "refused":
@@ -235,3 +248,65 @@ async def test_pause(setup, issue):
     assert len(list(s.root.glob("*/paused.json"))) == 1
     assert not list(s.root.glob("*/receipt.json"))
     s.client.__aexit__.assert_awaited_once()
+
+
+async def test_crossed_receipt(setup):
+    s = setup
+    batch = f61.Batch.model_validate(s.data)
+    await f61.run_batch(batch, s.root, authorized=2)
+    for name in ("receipt.json", "remote_started.json", "image.png"):
+        a, b = (s.root / f"job-x{i}" / name for i in range(2))
+        first = a.read_bytes()
+        a.write_bytes(b.read_bytes())
+        b.write_bytes(first)
+    with pytest.raises(ValueError):
+        await f61.run_batch(batch, s.root, authorized=2)
+    s.factory.assert_called_once()
+
+
+@pytest.mark.parametrize("issue", ["missing", "wrong", "ambiguous"])
+async def test_verify_current_identity(setup, issue):
+    s = setup
+    s.label.get_attribute.return_value = {
+        "missing": None,
+        "wrong": "other@example.org",
+        "ambiguous": "sample@example.org guest@example.org",
+    }[issue]
+    with pytest.raises(ValueError):
+        await f61.run_batch(f61.Batch.model_validate(s.data), s.root, authorized=2)
+    s.client.generate_image.assert_not_awaited()
+    s.cdp.detach.assert_awaited_once()
+
+
+@pytest.mark.parametrize("issue", ["swapped", "unbound", "grid", "same", "altered", "extra"])
+async def test_ambiguous_or_out_of_order(setup, issue):
+    s = setup
+
+    async def generate(*, project_id, req, on_checkpoint):
+        on_checkpoint(GenerationCheckpoint("submit_attempted"))
+        ids = ("a", "b", "c")
+        chips = [
+            {"reference_type": "media", "text": f"@{p.stem}-012abc89{p.suffix}"}
+            for p in req.ref_paths
+        ]
+        if issue == "swapped":
+            chips.reverse()
+        if issue == "same":
+            ids = ("a", "b", "a")
+        if issue == "altered":
+            chips[2]["reference_type"] = "entity"
+        if issue == "extra":
+            chips.append(chips[0])
+        if issue != "unbound":
+            req.on_bound(ids, chips)
+        workflow = "" if issue == "grid" else "w"
+        on_checkpoint(
+            GenerationCheckpoint("remote_started", media_ids=("m",), workflow_ids=(workflow,))
+        )
+        return GeneratedImage("m", workflow, 1, req.prompt, None, "", "private", (160, 90))
+
+    s.client.generate_image.side_effect = generate
+    with pytest.raises(ValueError):
+        await f61.run_batch(f61.Batch.model_validate(s.data), s.root, authorized=2)
+    s.client.download_image.assert_not_awaited()
+    s.client.generate_image.assert_awaited_once()

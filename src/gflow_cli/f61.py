@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import time
 from dataclasses import asdict
 from hashlib import sha256
@@ -15,12 +16,13 @@ from typing import Annotated, Any, Literal, cast
 from uuid import UUID, uuid4
 
 from PIL import Image
-from playwright.async_api import CDPSession
+from playwright.async_api import BrowserContext, CDPSession
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import GenerationCheckpoint
-from gflow_cli.api.image import Aspect, GenerateImageRequest, Model, ThinkingLevel
+from gflow_cli.api.image import Aspect, BoundImageRequest, Model, ThinkingLevel
+from gflow_cli.auth.verification import find_emails
 from gflow_cli.config import get_settings
 from gflow_cli.profile_store import is_valid_profile_name, read_account_file
 
@@ -83,9 +85,12 @@ class _Receipt(_Record):
     run: str
     seconds: float
     media: Text
-    workflow: str
+    workflow: Text
+    intent_sha256: Digest
+    reference_ids: tuple[Text, Text, Text]
     route: Literal["ui"]
     retried: Literal[False]
+    download_attempts: int = Field(ge=1)
     file: Literal["image.png", "image.jpg", "image.webp"]
     sha256: Digest
     width: int
@@ -119,6 +124,10 @@ def _completed(folder: Path, intent: dict[str, object]) -> _Receipt:
         if json.loads((folder / "intent.json").read_bytes()) != intent:
             raise ValueError("同键输入冲突")
         receipt = _Receipt.model_validate_json((folder / "receipt.json").read_bytes())
+        if receipt.intent_sha256 != sha256((folder / "intent.json").read_bytes()).hexdigest():
+            raise ValueError("回执与提交意图不符")
+        if json.loads((folder / "bound.json").read_bytes()) != list(receipt.reference_ids):
+            raise ValueError("挂载记录不符")
         remote = json.loads((folder / "remote_started.json").read_bytes())
         if remote["media_ids"] != [receipt.media] or remote["workflow_ids"] != [receipt.workflow]:
             raise ValueError("媒体编号不符")
@@ -162,6 +171,30 @@ async def _pid(session: CDPSession) -> int:
     return pid
 
 
+async def _verify_account(context: BrowserContext, batch: Batch) -> None:
+    # get_credits 已在当前会话打开工作区。沿用登录验证使用的账号入口，不读取整页文字。
+    pages = [p for p in context.pages if p.url.split("?")[0] == "https://flow.google.com/"]
+    if len(pages) != 1:
+        raise ValueError("无法确认当前工作区")
+    link = pages[0].locator('a[href*="SignOutOptions"]')
+    if await link.count() != 1:
+        raise ValueError("无法确认当前登录账号")
+    emails = set(find_emails(await link.get_attribute("aria-label") or ""))
+    if len(emails) != 1 or sha256(emails.pop().encode()).hexdigest() != batch.account_sha256:
+        raise ValueError("当前登录账号与授权不符")
+
+
+def _check_chips(paths: list[Path], ids: tuple[str, ...], chips: list[dict[str, str]]) -> None:
+    if len(ids) != 3 or len(set(ids)) != 3 or not all(ids) or len(chips) != 3:
+        raise ValueError("三图挂载数量或编号异常")
+    for path, chip in zip(paths, chips, strict=True):
+        # 上传器为每个文件名追加独立的八位随机标签。
+        name = chip.get("text", "").strip().removeprefix("@").strip()
+        pattern = rf"{re.escape(path.stem)}-[0-9a-f]{{8}}{re.escape(path.suffix)}"
+        if chip.get("reference_type") != "media" or not re.fullmatch(pattern, name):
+            raise ValueError("三图挂载顺序不符，禁止提交")
+
+
 async def _one(
     client: FlowApiClient, batch: Batch, job: Job, root: Path, run: str, pid: int, media: set[str]
 ) -> None:
@@ -173,7 +206,14 @@ async def _one(
             path = Path(temp) / f"{uuid4().hex}-{i}{ref.path.suffix}"
             path.write_bytes(ref.read())
             paths.append(path)
-        request = GenerateImageRequest(
+
+        def bound(ids: tuple[str, ...], chips: list[dict[str, str]]) -> None:
+            _check_chips(paths, ids, chips)
+            _save(folder / "bound.json", ids)
+
+        request = BoundImageRequest(
+            project_id=str(batch.project),
+            on_bound=bound,
             prompt=job.prompt,
             ref_paths=tuple(paths),
             model=Model(batch.model),
@@ -193,6 +233,8 @@ async def _one(
             project_id=str(batch.project), req=request, on_checkpoint=checkpoint
         )
         remote = json.loads((folder / "remote_started.json").read_bytes())
+        if not (folder / "bound.json").is_file() or not image.workflow_id.strip():
+            raise ValueError("缺少挂载记录或工作流编号，停止对账")
         if (
             not image.media_name
             or image.media_name in media
@@ -204,19 +246,31 @@ async def _one(
         ):
             raise ValueError("生成回执与任务不符，请对账")
         media.add(image.media_name)
-        target = await client.download_image(image, folder / "partial.jpg", output_root=folder)
+        attempts = 0
+
+        def downloading() -> None:
+            nonlocal attempts
+            attempts += 1
+            _save(folder / f"download-{attempts}.json", dict(time=time.time()))
+
+        target = await client.download_image(
+            image, folder / "partial.jpg", output_root=folder, on_attempt=downloading
+        )
         if target.parent != folder:
             raise ValueError("下载位置异常")
         receipt = _Receipt.model_validate(
             dict(
                 **_inspect(target),
                 pid=pid,
+                intent_sha256=sha256((folder / "intent.json").read_bytes()).hexdigest(),
+                reference_ids=json.loads((folder / "bound.json").read_bytes()),
                 run=run,
                 seconds=time.monotonic() - start,
                 media=image.media_name,
                 workflow=image.workflow_id,
                 route=image.route,
                 retried=image.retried,
+                download_attempts=attempts,
             )
         )
         target.rename(folder / receipt.file)
@@ -248,8 +302,8 @@ async def run_batch(batch: Batch, root: Path, *, authorized: int = 0) -> int:
         async with FlowApiClient(
             profile, settings=settings, out_dir=log, transport="ui_automation"
         ) as client:
-            context = client._context  # pyright: ignore[reportPrivateUsage]
-            if context is None or context.browser is None:
+            context = client.page.context
+            if context.browser is None:
                 raise ValueError("浏览器未连接")
             session = await context.browser.new_browser_cdp_session()
             try:
@@ -268,6 +322,7 @@ async def run_batch(batch: Batch, root: Path, *, authorized: int = 0) -> int:
                 await asyncio.sleep(120)
                 await observe("idle")
                 balance = await client.get_credits()
+                await _verify_account(context, batch)
                 _save(log / "session.json", dict(authenticated=True, credits=balance.credits))
                 if balance.credits <= 0:
                     raise ValueError("账号余额不足，暂停核实")

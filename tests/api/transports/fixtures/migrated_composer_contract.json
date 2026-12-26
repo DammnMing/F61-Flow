@@ -10,6 +10,7 @@
     "_blocking_overlays": "function (self, page: 'Page') -> 'Any' sha=56ec56281dbc1228",
     "_caret_to_end": "function (self, page: 'Page', *, composer: 'str' = \"[contenteditable='true']\", chip: 'str' = '.mention-chip') -> 'list[dict[str, str]]' sha=937e471ae93de906",
     "_click": "function (self, page: 'Page', locator: 'Any', *, named: 'str', timeout: 'int') -> 'None' sha=63db874898eccf2c",
+    "_click_image": "function (self, page: 'Page', submit: 'Locator', request: 'GenerateImageRequest', refs: 'tuple[str, ...]') -> 'None' sha=529f3de99946b214",
     "_close_agent_panel": "staticmethod (page: 'Page') -> 'tuple[bool, Exception | None]' sha=3c352bcc2a505927",
     "_close_pane": "function (self, page: 'Page', *, strict: 'bool' = True) -> 'None' sha=0d956b40eaae8be7",
     "_commit_requested_upload": "staticmethod (page: 'Page', name: 'str') -> 'tuple[list[str], _Enter]' sha=99495cc2e4555f3f",
@@ -64,7 +65,7 @@
     "send_prompt": "function (self, page: 'Page', prompt: 'str', *, append: 'bool' = False, selector: 'str' = \"[contenteditable='true']\") -> 'None' sha=a1a9f249bdd3ac6c",
     "submit_and_observe": "function (self, page: 'Page', *, poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', expect_media_id: 'str | None' = None, expect_end_media_id: 'str | None' = None, expect_reference_ids: 'tuple[str, ...]' = (), submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, adopt_ids: 'tuple[str, ...]' = (), adopt_prompt: 'str | None' = None, adopt_edit_of: 'str | None' = None, expect_prompt: 'str | None' = None, before_click: 'Callable[[], None] | None' = None) -> 'GenerationRecord' sha=f7a59058052805c9",
     "submit_and_observe_many": "function (self, page: 'Page', *, expected_count: 'int', poll_timeout_s: 'float', on_started: 'VideoStartedCallback | None', project_id: 'str | None', submit_rpcs: 'tuple[str, ...]' = ('YhhmEf', 'eb1hJf', 'MZZa6b', 'nprQif', 'bOKtO'), submit_selector: 'str | None' = None, request_check: 'Callable[[str, str], GFlowError | None] | None' = None, entry_counter: 'Callable[[Sequence[str], str], int] | None' = None, adopt_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GenerationRecord]' sha=dd9b485629bc0b39",
-    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GeneratedImage]' sha=1bdb4d8fea820a30",
+    "submit_images_and_observe": "function (self, page: 'Page', request: 'GenerateImageRequest', *, reference_ids: 'tuple[str, ...]' = (), entity_ids: 'tuple[str, ...]' = (), before_click: 'Callable[[], None] | None' = None) -> 'list[GeneratedImage]' sha=cd85198b2ff6ac7f",
     "upload": "function (self, page: 'Page', project_id: 'str', image_path: 'Path') -> 'tuple[str, str]' sha=f33460601b0af4b8"
   },
   "module_names": {
@@ -132,7 +133,7 @@
     "_count": "function (label: 'str') -> 're.Pattern[str]' sha=d080ef44271ee33d",
     "_duration": "function (label: 'str') -> 're.Pattern[str]' sha=bb3f8153a1522b98",
     "_first_uuid": "function (text: 'str') -> 'str | None' sha=49d33dac68bcc1d0",
-    "_guard_image_submit": "function (route: 'Any', request: 'Any', reference_ids: 'tuple[str, ...]', model: 'ImageModel | None', entity_ids: 'tuple[str, ...]' = (), *, on_judged: 'Callable[[str | None], None] | None' = None) -> 'str | None' sha=31c6d1a51ae4fd80",
+    "_guard_image_submit": "function (route: 'Any', request: 'Any', reference_ids: 'tuple[str, ...]', model: 'ImageModel | None', entity_ids: 'tuple[str, ...]' = (), *, ordered: 'bool' = False, on_judged: 'Callable[[str | None], None] | None' = None) -> 'str | None' sha=bac0e2e3e3f76fad",
     "_i2v_body_problem": "function (body: 'str', rpcid: 'str', media_id: 'str', end_media_id: 'str | None' = None, prompt: 'str | None' = None) -> 'str | None' sha=d202797b57cb3d89",
     "_image_body_problem": "function (body: 'str', reference_ids: 'tuple[str, ...]', model: 'ImageModel | None' = None, entity_ids: 'tuple[str, ...]' = ()) -> 'str | None' sha=c8bca88093c8c831",
     "_image_body_references": "function (body: 'str') -> 'tuple[set[str], set[str]] | None' sha=b28f62e26c8e81dd",

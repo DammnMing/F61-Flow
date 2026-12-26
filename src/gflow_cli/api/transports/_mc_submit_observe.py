@@ -19,6 +19,8 @@ import structlog
 
 from gflow_cli.api._flow_session import _is_target_closed  # pyright: ignore[reportPrivateUsage]
 from gflow_cli.api.dto import GeneratedImage
+from gflow_cli.api.image import BoundImageRequest
+from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.submit_policy import mark_possibly_billed
 from gflow_cli.api.submit_policy import note_finished as _note_finished
 from gflow_cli.api.transports._mc_common import (
@@ -45,11 +47,11 @@ from gflow_cli.api.transports._mc_common import (
     SUBMIT_RPCS,
     VISIBLE_OVERLAY,
     _grid_images,
-    _guard_image_submit,
     _image_body_problem,
     _image_body_references,
     _ligature,
     _outcome_unknown,
+    _parse_image_body,
     _raise_if_out_of_credits,
     _recover_images,
     _submit_body_problem,
@@ -410,6 +412,36 @@ def _aborted_before_send(problem: str, rpcid: str) -> WireFormatError:
     return refused
 
 
+async def _guard_image_submit(
+    route: Any,
+    request: Any,
+    reference_ids: tuple[str, ...],
+    model: ImageModel | None,
+    entity_ids: tuple[str, ...] = (),
+    *,
+    ordered: bool = False,
+    on_judged: Callable[[str | None], None] | None = None,
+) -> str | None:
+    """Abort an ``ogiZ0b`` submit that does not carry its references, before Flow acts.
+
+    The observer path (``_image_body_problem`` in ``on_request``) only refuses to *report*
+    such a run: by then Flow has generated it, spent quota and added an image (#913,
+    SCENARIO #15). Returns the problem when aborted, ``None`` when let through.
+    ``on_judged(problem)`` runs before the route is settled (#1518).
+    """
+    body = request_body(request)
+    problem = _image_body_problem(body, reference_ids, model, entity_ids)
+    if ordered and not problem and _parse_image_body(body, ordered=reference_ids) is None:
+        problem = "Expected a single image entry with uploads in the requested order."
+    if on_judged is not None:
+        on_judged(problem)
+    if problem is not None:
+        await route.abort()
+        return problem
+    await route.continue_()
+    return None
+
+
 def _image_request_listener(
     route_error: asyncio.Future[WireFormatError],
     verdicts: _VerdictTracker,
@@ -708,9 +740,12 @@ class _StatusWire:
         image = record.image
         if image.media_name in self.known:
             return False
-        if record.rpcid in _IMAGE_SUBMIT_WIRE_RPCS or {image.workflow_id, image.media_name} & (
-            self.submit_ids
-        ):
+        linked = record.rpcid in _IMAGE_SUBMIT_WIRE_RPCS or bool(
+            {image.workflow_id, image.media_name} & self.submit_ids
+        )
+        if isinstance(self.request, BoundImageRequest):
+            return linked and record.project == self.request.project_id
+        if linked:
             return True
         # shortcut: a submit reply naming only its project (or nothing) falls back to the
         # grid baseline; any other id in it disables the fallback. Upgrade when the
@@ -769,7 +804,12 @@ class _StatusWire:
         self._take(records, _UUID_RE.findall(text) if is_submit else None)
         if len(self.images) >= self.request.count and not result.done():
             log.info("migrated.image_from_status_reply", count=len(self.images))
-            result.set_result(list(self.images.values())[: self.request.count])
+            images = list(self.images.values())
+            result.set_result(
+                images
+                if isinstance(self.request, BoundImageRequest)
+                else images[: self.request.count]
+            )
 
     def settle_partial(self) -> None:
         """At the deadline, settle the run with the fewer images Flow finished, if any.
@@ -1103,6 +1143,13 @@ class SubmitObserveMixin(MentionMixin):
             await self._verify_submit_target(page, submit)
             return submit
 
+    async def _click_image(
+        self, page: Page, submit: Locator, request: GenerateImageRequest, refs: tuple[str, ...]
+    ) -> None:
+        if isinstance(request, BoundImageRequest):
+            request.on_bound(refs, await self.read_chips(page))
+        await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
+
     async def submit_images_and_observe(
         self,
         page: Page,
@@ -1182,6 +1229,7 @@ class SubmitObserveMixin(MentionMixin):
                     reference_ids,
                     request.model,
                     entity_ids,
+                    ordered=isinstance(request, BoundImageRequest),
                     on_judged=lambda problem: _judge_image(raw_request, problem),
                 )
             except Exception:
@@ -1226,7 +1274,7 @@ class SubmitObserveMixin(MentionMixin):
             async with _closed_or_composer_error(
                 page, before_click, watch=request.count == 1
             ) as closed:
-                await self._click(page, submit, named=SUBMIT_BUTTON, timeout=5000)
+                await self._click_image(page, submit, request, reference_ids)
                 await _wait_for_outcome(
                     {result, body_lost, closed}, route_error, submit_left, IMAGE_REPLY_BUDGET_S
                 )

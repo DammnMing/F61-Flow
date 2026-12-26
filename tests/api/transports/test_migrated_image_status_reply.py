@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from gflow_cli.api.image import GenerateImageRequest
+from gflow_cli.api.image import BoundImageRequest, GenerateImageRequest
 from gflow_cli.api.transports import _mc_submit_observe
 from gflow_cli.api.transports._mc_common import IMAGE_STATUS_SUBMIT_RPC, SubmitWatch
 from gflow_cli.api.transports._mc_submit_observe import status_reply_images
@@ -544,3 +544,26 @@ async def test_a_refusal_with_two_submits_never_claims_nothing_was_charged(
         await MigratedComposer().submit_images_and_observe(page, _request())
 
     assert (raised.value.charged, raised.value.next_action) == ("maybe", "reconcile")
+
+
+@pytest.mark.parametrize("issue", ["none", "foreign", "unconfirmed", "lost"])
+async def test_bound_image_requires_its_project_and_submit_evidence(
+    short_budget: None, issue: str
+) -> None:
+    seen = []
+    request = BoundImageRequest(
+        prompt="a blue cup",
+        project_id=OTHER if issue == "foreign" else PROJECT,
+        on_bound=lambda ids, chips: seen.append(ids),
+    )
+    submit = _z9_reply(PROJECT) if issue == "unconfirmed" else _status("z9_submitted", "Z9cAtf")
+    page = _page(submit, _status("ifx_done"))
+    if issue == "lost":
+        page = _page((_batch_url("Z9cAtf"), LOST_BODY))
+    if issue == "none":
+        images = await MigratedComposer().submit_images_and_observe(page, request)
+        assert [image.media_name for image in images] == [MEDIA]
+    else:
+        with pytest.raises(TransportTimeoutError):
+            await MigratedComposer().submit_images_and_observe(page, request)
+    assert seen == [()]
