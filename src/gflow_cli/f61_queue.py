@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import json
+from collections import defaultdict
 from hashlib import sha256
 from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveFloat, model_validator
 
-from gflow_cli.f61 import Batch, Job, _preflight, _save, _validate_job, run_batch
+from gflow_cli.f61 import Batch, Job, _preflight, _Receipt, _save, _validate_job, run_batch
 from gflow_cli.f61_assets import Index, Target
 
 if TYPE_CHECKING:
@@ -50,14 +51,15 @@ class Queue(BaseModel):
         pending, _ = _preflight(batch, root, len(batch.jobs), index)
         if pending and tuple(pending) != batch.jobs[-len(pending) :]:
             raise ValueError("回执顺序异常，请对账")
-        for run in root.glob("run-*"):
-            if not (run / "closed.json").is_file() or (run / "paused.json").exists():
-                raise ValueError("上次运行未正常结束，请对账")
         t = Target(batch.account_sha256, str(batch.project))
+        runs: dict[str, set[str]] = defaultdict(set)
         for job in batch.jobs[: len(batch.jobs) - len(pending)]:
-            _check_finished(index, t, batch, job, root)
+            run = _check_finished(index, t, batch, job, root)
+            runs[f"run-{run}"].add(f"after-{job.key}.json")
+        _check_runs(root, runs)
         for job in pending:
             style, color = _validate_job(index, t, batch, job)
+            _check_references(index, t, job)
             if index.db.execute(
                 """SELECT 1 FROM results WHERE style=? AND color=? AND version=?
                 UNION ALL
@@ -71,25 +73,72 @@ class Queue(BaseModel):
         return pending
 
 
-def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path) -> None:
+class _Closed(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+    time: PositiveFloat
+    generated: NonNegativeInt
+
+
+def _check_runs(root: Path, runs: dict[str, set[str]]) -> None:
+    """每份回执必须属于已关闭的一段。单独准备素材的运行生成数为零。"""
+    for folder in root.glob("run-*"):
+        try:
+            closed = _Closed.model_validate_json((folder / "closed.json").read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ValueError("上次运行未正常结束，请对账") from exc
+        expected = runs.pop(folder.name, set())
+        if (
+            (folder / "paused.json").exists()
+            or closed.generated != len(expected)
+            or {p.name for p in folder.glob("after-*.json") if p.is_file()} != expected
+        ):
+            raise ValueError("运行记录与回执不符，请对账")
+    if runs:
+        raise ValueError("回执所属运行缺失，请对账")
+
+
+def _check_references(index: Index, t: Target, job: Job, receipt: _Receipt | None = None) -> None:
+    rows = index.db.execute(
+        """SELECT u.slot,u.media,u.status,c.hash,c.active,c.state FROM uses u
+        LEFT JOIN cloud_assets c USING(account,project,media)
+        WHERE u.account=? AND u.project=? AND u.task=? COLLATE NOCASE ORDER BY u.slot""",
+        (*t, job.key),
+    ).fetchall()
+    if receipt is None:
+        task = index.db.execute(
+            "SELECT task FROM tasks WHERE account=? AND project=? AND task=?", (*t, job.key)
+        ).fetchone()
+        if not task and not rows:
+            return
+        if not task or task["task"] != job.key:
+            raise ValueError("待执行任务与引用归属不符，请对账")
+    if len(rows) != 3:
+        raise ValueError("三图引用不完整，请对账")
+    for i, (row, ref) in enumerate(zip(rows, job.refs, strict=True)):
+        if row["slot"] != i or row["hash"] != ref.sha256:
+            raise ValueError("三图引用错位，请对账")
+        if receipt:
+            if row["status"] != "done" or row["media"] != receipt.reference_ids[i]:
+                raise ValueError("三图引用与回执不符，请对账")
+        elif row["status"] != "prepared" or not row["active"] or row["state"] != "ready":
+            raise ValueError("待执行引用状态异常，请对账")
+
+
+def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path) -> str:
     """预检已核实文件、回执与成图编号。续跑前再核对任务、三图和正式请求。"""
     folder = root.resolve() / f"job-{job.key.lower()}"
+    if (folder / "receipt.pending.json").exists():
+        raise ValueError("正式回执与待核对回执并存，请对账")
     intent = sha256(json.dumps(batch.intent(job), sort_keys=True).encode()).hexdigest()
     args = (*t, job.key)
     task = index.db.execute(
         "SELECT intent,status FROM tasks WHERE account=? AND project=? AND task=?", args
     ).fetchone()
-    refs = index.db.execute(
-        """SELECT u.slot,u.media,u.status,c.hash FROM uses u
-        JOIN cloud_assets c USING(account,project,media)
-        WHERE u.account=? AND u.project=? AND u.task=? COLLATE NOCASE ORDER BY u.slot""",
-        args,
-    ).fetchall()
     result = index.result(t, job.key)
     try:
-        bound = json.loads((folder / "bound.json").read_bytes())
+        receipt = _Receipt.model_validate_json((folder / "receipt.json").read_bytes())
         wire = json.loads((folder / "wire.json").read_bytes())
-        valid_wire = wire["intercepted"] is False and wire["ids"] == bound
+        valid_wire = wire["intercepted"] is False and wire["ids"] == list(receipt.reference_ids)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise ValueError("缺少有效提交记录，请对账") from exc
     if (
@@ -99,10 +148,16 @@ def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path)
         or result["receipt"] != str(folder / "receipt.json")
         or result["version"] != job.version
         or not valid_wire
-        or [tuple(row) for row in refs]
-        != [(i, bound[i], "done", ref.sha256) for i, ref in enumerate(job.refs)]
+        or not index.db.execute(
+            """SELECT 1 FROM catalog f JOIN catalog b USING(style,color,version)
+            WHERE f.style=? AND f.color=? AND f.version=? AND f.role='front'
+            AND b.role='back' AND f.hash=? AND b.hash=?""",
+            (result["style"], result["color"], job.version, job.front.sha256, job.back.sha256),
+        ).fetchone()
     ):
         raise ValueError("已完成任务与索引或提交记录冲突，请对账")
+    _check_references(index, t, job, receipt)
+    return receipt.run
 
 
 async def run_segment(queue: Queue, root: Path, index: Index, *, limit: int = 0) -> int:

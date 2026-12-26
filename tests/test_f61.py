@@ -436,22 +436,7 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
         db = Index(s.tmp_path / "full.db")
         restored = Queue.load(s.root)
         assert restored.remaining(s.root, db) == list(batch.jobs[2:])
-        for change in (
-            "UPDATE tasks SET status='pending' WHERE task='x0'",
-            "DELETE FROM uses WHERE task='x0' AND slot=1",
-            "UPDATE results SET receipt='other' WHERE task='x0'",
-        ):
-            db.db.execute(change)
-            with pytest.raises(ValueError, match="对账"):
-                restored.remaining(s.root, db)
-            db.db.rollback()
-        wire = s.root / "job-x0" / "wire.json"
-        saved = wire.read_bytes()
-        for damaged in ('{"ids": [], "intercepted": false}', "null", "{"):
-            wire.write_text(damaged, encoding="utf8")
-            with pytest.raises(ValueError, match="对账"):
-                restored.remaining(s.root, db)
-        wire.write_bytes(saved)
+        _check_segment_conflicts(s.root, restored, db)
         assert await run_segment(restored, s.root, db, limit=3) == 3
         assert [call.kwargs["req"].prompt for call in s.client.generate_image.await_args_list] == [
             j.prompt for j in batch.jobs
@@ -560,3 +545,66 @@ async def test_flow_adapter(setup, monkeypatch):
         async with fc.connect(batch.profile, Target("0" * 64, t.project), s.root):
             pytest.fail()
     db.close()
+
+
+def _check_segment_conflicts(root, restored, db):
+    for change in (
+        "UPDATE uses SET status='done' WHERE task='x2' AND slot=1",
+        "UPDATE uses SET slot=3 WHERE task='x2' AND slot=1",
+        "UPDATE uses SET status='prepared' WHERE task='x0' AND slot=1",
+        "UPDATE cloud_assets SET active=0",
+        "DELETE FROM uses WHERE task='x2' AND slot=0",
+        "DELETE FROM tasks WHERE task='x2'",
+        "UPDATE results SET style='other' WHERE task='x0'",
+        "UPDATE results SET color='other' WHERE task='x0'",
+        "UPDATE tasks SET status='pending' WHERE task='x0'",
+        "DELETE FROM uses WHERE task='x0' AND slot=1",
+        "UPDATE results SET receipt='other' WHERE task='x0'",
+    ):
+        db.db.execute(change)
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+        db.db.rollback()
+    wire = root / "job-x0" / "wire.json"
+    saved = wire.read_bytes()
+    for damaged in ('{"ids": [], "intercepted": false}', "null", "{"):
+        wire.write_text(damaged, encoding="utf8")
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    wire.write_bytes(saved)
+
+    path = root / "job-x0" / "receipt.json"
+    pending = path.with_name("receipt.pending.json")
+    pending.write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    pending.unlink()
+    data = path.read_bytes()
+    receipt = json.loads(data)
+    path.write_text(json.dumps({**receipt, "run": "missing"}), encoding="utf8")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    path.write_bytes(data)
+    run = root / ("run-" + receipt["run"])
+    closed = run / "closed.json"
+    original = closed.read_bytes()
+    for data in (
+        b"",
+        b"{}",
+        b'{"time":1,"generated":0}',
+        b'{"time":1,"generated":1}',
+        b'{"time":1,"generated":true}',
+    ):
+        closed.write_bytes(data)
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    closed.write_bytes(original)
+    paused = run / "paused.json"
+    paused.write_text("{}", encoding="utf8")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    paused.unlink()
+    hidden = run.rename(root / "missing")
+    with pytest.raises(ValueError, match="对账"):
+        restored.remaining(root, db)
+    hidden.rename(run)
