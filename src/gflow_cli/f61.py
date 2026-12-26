@@ -7,6 +7,7 @@ import json
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from hashlib import sha256
 from io import BytesIO
@@ -21,9 +22,13 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstra
 
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import GenerationCheckpoint
-from gflow_cli.api.image import Aspect, BoundImageRequest, Model, ThinkingLevel
+from gflow_cli.api.image import Aspect, ImageRef, Model, ThinkingLevel
+from gflow_cli.api.transports._f61_binding import StrictImageRequest
 from gflow_cli.auth.verification import find_emails
-from gflow_cli.config import get_settings
+from gflow_cli.config import Settings, get_settings
+from gflow_cli.f61_assets import Index, Target
+from gflow_cli.f61_cloud import FlowCloud, linked
+from gflow_cli.f61_sync import Entry, Sync
 from gflow_cli.profile_store import is_valid_profile_name, read_account_file
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -148,7 +153,7 @@ def _completed(folder: Path, intent: dict[str, object]) -> _Receipt:
         raise ValueError("存在未决任务、输入冲突或回执损坏，请先对账") from exc
 
 
-def _preflight(batch: Batch, root: Path, authorized: int) -> tuple[list[Job], set[str]]:
+def _preflight(batch: Batch, root: Path | None, authorized: int) -> tuple[list[Job], set[str]]:
     pending: list[Job] = []
     media: set[str] = set()
     keys: set[str] = set()
@@ -161,6 +166,9 @@ def _preflight(batch: Batch, root: Path, authorized: int) -> tuple[list[Job], se
         pairs.add(pair)
         for ref in job.refs:
             ref.read()
+        if root is None:
+            pending.append(job)
+            continue
         folder = root / f"job-{job.key.lower()}"
         if folder.exists():
             receipt = _completed(folder, batch.intent(job))
@@ -181,6 +189,10 @@ async def _pid(session: CDPSession) -> int:
 
 
 async def _verify_account(context: BrowserContext, batch: Batch) -> None:
+    await verify_identity(context, batch.account_sha256)
+
+
+async def verify_identity(context: BrowserContext, account: str) -> None:
     # get_credits 已在当前会话打开工作区。沿用登录验证使用的账号入口，不读取整页文字。
     pages = [p for p in context.pages if p.url.split("?")[0] == "https://flow.google.com/"]
     if len(pages) != 1:
@@ -189,7 +201,7 @@ async def _verify_account(context: BrowserContext, batch: Batch) -> None:
     if await link.count() != 1:
         raise ValueError("无法确认当前登录账号")
     emails = set(find_emails(await link.get_attribute("aria-label") or ""))
-    if len(emails) != 1 or sha256(emails.pop().encode()).hexdigest() != batch.account_sha256:
+    if len(emails) != 1 or sha256(emails.pop().encode()).hexdigest() != account:
         raise ValueError("当前登录账号与授权不符")
 
 
@@ -205,31 +217,19 @@ def _check_chips(paths: list[Path], ids: tuple[str, ...], chips: list[dict[str, 
 
 
 async def _one(
-    client: FlowApiClient, batch: Batch, job: Job, root: Path, run: str, pid: int, media: set[str]
+    client: FlowApiClient,
+    batch: Batch,
+    job: Job,
+    root: Path,
+    run: str,
+    pid: int,
+    media: set[str],
+    prepared: dict[str, Entry] | None = None,
 ) -> None:
     start = time.monotonic()
     folder = root / f"job-{job.key.lower()}"
     with TemporaryDirectory(dir=root) as temp:
-        paths: list[Path] = []
-        for i, ref in enumerate(job.refs):
-            path = Path(temp) / f"{uuid4().hex}-{i}{ref.path.suffix}"
-            path.write_bytes(ref.read())
-            paths.append(path)
-
-        def bound(ids: tuple[str, ...], chips: list[dict[str, str]]) -> None:
-            _check_chips(paths, ids, chips)
-            _save(folder / "bound.json", ids)
-
-        request = BoundImageRequest(
-            project_id=str(batch.project),
-            on_bound=bound,
-            prompt=job.prompt,
-            ref_paths=tuple(paths),
-            model=Model(batch.model),
-            aspect=Aspect.LANDSCAPE,
-            thinking_level=ThinkingLevel.HIGH,
-            count=batch.count,
-        )
+        request = _request(job, batch, folder, Path(temp), prepared)
         folder.mkdir()
         _save(folder / "intent.json", batch.intent(job))
 
@@ -262,11 +262,21 @@ async def _one(
             attempts += 1
             _save(folder / f"download-{attempts}.json", dict(time=time.time()))
 
+        download_start = time.monotonic()
         target = await client.download_image(
             image, folder / "partial.jpg", output_root=folder, on_attempt=downloading
         )
         if target.parent != folder:
             raise ValueError("下载位置异常")
+        _save(
+            folder / "timing.json",
+            dict(
+                end=time.time(),
+                start=start,
+                download_start=download_start,
+                download=time.monotonic() - download_start,
+            ),
+        )
         receipt = _Receipt.model_validate(
             dict(
                 **_inspect(target),
@@ -287,23 +297,68 @@ async def _one(
         _completed(folder, batch.intent(job))
 
 
-async def run_batch(batch: Batch, root: Path, *, authorized: int = 0) -> int:
-    """授权仅针对传入的批次。返回本次新增张数，异常或取消直接向调用者传播。"""
-    settings = get_settings()
+def _validate_job(index: Index, t: Target, batch: Batch, job: Job) -> tuple[str, str]:
+    index.require(t)
+    intent = sha256(json.dumps(batch.intent(job), sort_keys=True).encode()).hexdigest()
+    prior = index.db.execute(
+        "SELECT intent,status FROM tasks WHERE account=? AND project=? AND task=?", (*t, job.key)
+    ).fetchone()
+    if index.result(t, job.key) or (prior and tuple(prior) != (intent, "prepared")):
+        raise ValueError("索引已有提交或输入冲突，请对账")
+    source = index.db.execute(
+        """SELECT f.style,f.color FROM wanted f JOIN wanted b
+    USING(account,project,style,color,version) WHERE f.account=? AND f.project=? AND f.role='front'
+    AND b.role='back' AND f.hash=? AND b.hash=? AND f.version=?""",
+        (*t, job.front.sha256, job.back.sha256, job.version),
+    ).fetchall()
     if (
-        settings.storage_uri
-        or settings.concurrency != 1
-        or not is_valid_profile_name(batch.profile)
+        len(source) != 1
+        or not index.db.execute(
+            """SELECT 1 FROM wanted WHERE account=? AND project=?
+    AND hash=? AND role='common'""",
+            (*t, job.mannequin.sha256),
+        ).fetchone()
     ):
-        raise ValueError("需要本地单会话配置")
-    profile = settings.profile_subdir(batch.profile)
-    account = read_account_file(profile)
-    if not account or sha256(account.encode()).hexdigest() != batch.account_sha256:
-        raise ValueError("授权账号不符")
+        raise ValueError("款色未分配、分配冲突或版本过期")
+    return source[0][0], source[0][1]
+
+
+async def prepare_batch(
+    batch: Batch, root: Path, index: Index, *, uploads: int = 0, restore: bool = False
+) -> int:
+    """仅准备素材，返回新增上传数量。"""
+    return await _run(batch, root, 10, index, uploads, restore, True)
+
+
+async def run_batch(
+    batch: Batch,
+    root: Path,
+    *,
+    authorized: int = 0,
+    index: Index | None = None,
+    uploads: int = 0,
+    restore: bool = False,
+) -> int:
+    return await _run(batch, root, authorized, index, uploads, restore, False)
+
+
+async def _run(
+    batch: Batch,
+    root: Path,
+    authorized: int,
+    index: Index | None,
+    uploads: int,
+    restore: bool,
+    prepare: bool,
+) -> int:
+    """授权仅针对传入的批次。返回本次新增张数，异常或取消直接向调用者传播。"""
+    settings, profile = _profile(batch)
     root = root.resolve()
     pending, media = _preflight(batch, root, authorized)
     if not pending:
         return 0
+    t = Target(batch.account_sha256, str(batch.project))
+    _check_pending(index, t, batch, pending, uploads, restore)
     run = uuid4().hex
     log = root / f"run-{run}"
     log.mkdir(parents=True)
@@ -327,17 +382,21 @@ async def run_batch(batch: Batch, root: Path, *, authorized: int = 0) -> int:
                     if current != pid or client.relaunch_generation != 0:
                         raise ValueError("浏览器会话变更，停止对账")
 
-                await observe("ready")
-                await asyncio.sleep(120)
-                await observe("idle")
-                balance = await client.get_credits()
-                await _verify_account(context, batch)
-                _save(log / "session.json", dict(authenticated=True, credits=balance.credits))
-                if balance.credits <= 0:
-                    raise ValueError("账号余额不足，暂停核实")
-                for job in pending:
+                await _start(client, context, batch, t, observe, prepare, index, log)
+                prepared = None
+                added = 0
+                if index:
+                    prepared, added = await _prepare(
+                        index, client, t, batch, pending, log, uploads, restore
+                    )
+                for job in [] if prepare else pending:
                     await observe(f"before-{job.key}")
-                    await _one(client, batch, job, root, run, pid, media)
+                    if index and prepared:
+                        await _generate_indexed(
+                            client, index, batch, job, root, run, pid, media, prepared
+                        )
+                    else:
+                        await _one(client, batch, job, root, run, pid, media)
                     await observe(f"after-{job.key}")
                 await observe("end")
             finally:
@@ -345,5 +404,197 @@ async def run_batch(batch: Batch, root: Path, *, authorized: int = 0) -> int:
     except BaseException as exc:
         _save(log / "paused.json", dict(time=time.time(), error=type(exc).__name__))
         raise
-    _save(log / "closed.json", dict(time=time.time(), generated=len(pending)))
-    return len(pending)
+    _save(log / "closed.json", dict(time=time.time(), generated=0 if prepare else len(pending)))
+    return added if prepare else len(pending)
+
+
+async def _generate_indexed(
+    client: FlowApiClient,
+    index: Index,
+    batch: Batch,
+    job: Job,
+    root: Path,
+    run: str,
+    pid: int,
+    media: set[str],
+    prepared: dict[str, Entry],
+) -> None:
+    t = Target(batch.account_sha256, str(batch.project))
+    with index.db:
+        index.db.execute("BEGIN IMMEDIATE")
+        style, color = _validate_job(index, t, batch, job)
+        index.db.execute(
+            "UPDATE tasks SET status='pending' WHERE account=? AND project=? AND task=?",
+            (*t, job.key),
+        )
+    await FlowCloud(client, t).verify()
+    await _one(client, batch, job, root, run, pid, media, prepared)
+    folder = root / f"job-{job.key.lower()}"
+    done = _completed(folder, batch.intent(job))
+    cloud = FlowCloud(client, t)
+    for attempt in range(5):
+        frame = await cloud.frame()
+        records: list[Any] = frame[2] or []
+        if any(m[0] == done.media for m in records):
+            linked(frame, done.media, done.workflow, list(done.reference_ids))
+            break
+        await asyncio.sleep(attempt + 1)
+    else:
+        raise ValueError("成图关联待核对")
+    with index.db:
+        index.db.execute(
+            "UPDATE uses SET status='done' WHERE account=? AND project=? AND task=?",
+            (*t, job.key),
+        )
+        index.db.execute(
+            "UPDATE tasks SET status='done' WHERE account=? AND project=? AND task=?",
+            (*t, job.key),
+        )
+        index.db.execute(
+            "UPDATE cloud_assets SET last_used=unixepoch() WHERE account=? "
+            "AND project=? AND media IN (?,?,?)",
+            (*t, *done.reference_ids),
+        )
+        index.db.execute(
+            "INSERT INTO results VALUES(?,?,?,?,?,?,?,?,?,'pending')",
+            (
+                *t,
+                job.key,
+                style,
+                color,
+                job.version,
+                done.media,
+                done.workflow,
+                str(folder / "receipt.json"),
+            ),
+        )
+
+
+def _request(
+    job: Job, batch: Batch, folder: Path, temp: Path, prepared: dict[str, Entry] | None
+) -> StrictImageRequest:
+    paths: list[Path] = []
+    refs: list[ImageRef] = []
+    for i, ref in enumerate(job.refs):
+        if prepared:
+            ref.read()
+            e = prepared[ref.sha256]
+            refs.append(ImageRef(e.media, e.name, in_project=True))
+            continue
+        path = Path(temp) / f"{uuid4().hex}-{i}{ref.path.suffix}"
+        path.write_bytes(ref.read())
+        paths.append(path)
+
+    def bound(ids: tuple[str, ...], chips: list[dict[str, str]]) -> None:
+        if refs:
+            if ids != tuple(r.name for r in refs) or (
+                chips
+                and (len(chips) != 3 or any(c.get("reference_type") != "media" for c in chips))
+            ):
+                raise ValueError("三图挂载不符")
+        else:
+            _check_chips(paths, ids, chips)
+        _save(folder / "bound.json", ids)
+
+    request = StrictImageRequest(
+        refs=tuple(refs),
+        report=lambda name, event: _save(folder / f"{name}.json", event),
+        project_id=str(batch.project),
+        on_bound=bound,
+        prompt=job.prompt,
+        ref_paths=tuple(paths),
+        model=Model(batch.model),
+        aspect=Aspect.LANDSCAPE,
+        thinking_level=ThinkingLevel.HIGH,
+        count=batch.count,
+    )
+    return request
+
+
+async def _prepare(
+    index: Index,
+    client: FlowApiClient,
+    t: Target,
+    batch: Batch,
+    pending: list[Job],
+    log: Path,
+    uploads: int,
+    restore: bool,
+) -> tuple[dict[str, Entry], int]:
+    started = time.monotonic()
+    sync = Sync(index, FlowCloud(client, t))
+    before = len(index.copies(t))
+    prepared = await sync.run(
+        uploads=uploads,
+        restore=restore,
+        only={r.sha256 for j in pending for r in j.refs},
+    )
+    added = len(index.copies(t)) - before
+    _save(
+        log / "prepared.json",
+        dict(seconds=time.monotonic() - started, uploaded=added),
+    )
+    with index.db:
+        index.db.execute("BEGIN IMMEDIATE")
+        for job in pending:
+            _validate_job(index, t, batch, job)
+            fingerprint = sha256(json.dumps(batch.intent(job), sort_keys=True).encode()).hexdigest()
+            index.db.execute(
+                "INSERT OR REPLACE INTO tasks VALUES(?,?,?,?,'prepared')",
+                (*t, job.key, fingerprint),
+            )
+            for n, r in enumerate(job.refs):
+                index.db.execute(
+                    "INSERT OR REPLACE INTO uses VALUES(?,?,?,?,?,'prepared')",
+                    (*t, job.key, n, prepared[r.sha256].media),
+                )
+    return prepared, added
+
+
+def _profile(batch: Batch) -> tuple[Settings, Path]:
+    settings = get_settings()
+    if (
+        settings.storage_uri
+        or settings.concurrency != 1
+        or not is_valid_profile_name(batch.profile)
+    ):
+        raise ValueError("需要本地单会话配置")
+    profile = settings.profile_subdir(batch.profile)
+    account = read_account_file(profile)
+    if not account or sha256(account.encode()).hexdigest() != batch.account_sha256:
+        raise ValueError("授权账号不符")
+    return settings, profile
+
+
+async def _start(
+    client: FlowApiClient,
+    context: BrowserContext,
+    batch: Batch,
+    t: Target,
+    observe: Callable[[str], Awaitable[None]],
+    prepare: bool,
+    index: Index | None,
+    log: Path,
+) -> None:
+    await observe("ready")
+    if not prepare:
+        await asyncio.sleep(120)
+    await observe("idle")
+    balance = await client.get_credits()
+    if index:
+        await FlowCloud(client, t).verify()
+    else:
+        await _verify_account(context, batch)
+    _save(log / "session.json", dict(authenticated=True, credits=balance.credits))
+    if balance.credits <= 0:
+        raise ValueError("账号余额不足，暂停核实")
+
+
+def _check_pending(
+    index: Index | None, t: Target, batch: Batch, pending: list[Job], uploads: int, restore: bool
+) -> None:
+    if type(uploads) is not int or uploads < 0 or type(restore) is not bool:
+        raise ValueError("同步授权无效")
+    if index:
+        for job in pending:
+            _validate_job(index, t, batch, job)

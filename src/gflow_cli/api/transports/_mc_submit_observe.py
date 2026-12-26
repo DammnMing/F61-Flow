@@ -23,6 +23,7 @@ from gflow_cli.api.image import BoundImageRequest
 from gflow_cli.api.image import Model as ImageModel
 from gflow_cli.api.submit_policy import mark_possibly_billed
 from gflow_cli.api.submit_policy import note_finished as _note_finished
+from gflow_cli.api.transports._f61_binding import StrictImageRequest
 from gflow_cli.api.transports._mc_common import (
     _CARET_TO_END_JS,
     ABORTED_BEFORE_SEND,
@@ -1229,7 +1230,9 @@ class SubmitObserveMixin(MentionMixin):
         # References and characters already exist; a late-listed upload is not output.
         baseline = None if grid is None else {*grid, *reference_ids, *entity_ids}
 
-        guarded = bool(reference_ids or entity_ids)
+        # F61 owns the page route through tab close, including the status submit.
+
+        guarded = bool(reference_ids or entity_ids) and not isinstance(request, StrictImageRequest)
         verdicts = _VerdictTracker(guarded=guarded)
         submit_left = asyncio.Event()  # the image submit passed the guard: Flow may bill it
 
