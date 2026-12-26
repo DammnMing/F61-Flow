@@ -127,6 +127,10 @@ class _VerdictTracker:
         self._judged[id(request)] = (request, aborted)
         self._changed.set()
 
+    def allowed(self, request: Any) -> bool:
+        verdict = self._judged.get(id(request))
+        return verdict is not None and verdict[0] is request and not verdict[1]
+
     def _awaiting_guard(self) -> bool:
         return self._guarded and any(id(req) not in self._judged for req, _ in self._verdicts)
 
@@ -716,8 +720,38 @@ class _StatusWire:
     submits: int = 0
     seen: dict[str, _StatusRecord] = field(default_factory=dict[str, _StatusRecord])
     images: dict[str, GeneratedImage] = field(default_factory=dict[str, GeneratedImage])
+    observed: list[Any] = field(default_factory=list[Any])
+
+    def _require_matching_submit(self, response: Any) -> None:
+        if not isinstance(self.request, BoundImageRequest):
+            return
+        if len(self.observed) != 1:
+            raise _outcome_unknown("Missing or multiple image submissions")
+        if self.observed[0] is not getattr(response, "request", None):
+            raise _outcome_unknown("An unrelated image submit reply was observed")
+
+    def legacy_reply(self, response: Any, text: str) -> list[GeneratedImage]:
+        self._require_matching_submit(response)
+        if isinstance(self.request, BoundImageRequest) and (
+            self.submits or not self.verdicts.allowed(response.request)
+        ):
+            raise _outcome_unknown("No matching guarded image submission")
+        return ogiz0b_reply_images(text, self.request)
+
+    def confirmed_images(self) -> list[GeneratedImage]:
+        images = self.result.result()
+        if isinstance(self.request, BoundImageRequest):
+            if len(self.observed) != 1:
+                raise _outcome_unknown("Missing or multiple image submissions")
+            if any(image.media_name in self.known for image in images):
+                raise _outcome_unknown("Image existed before submission")
+        return images
 
     def on_request(self, raw_request: Any) -> None:
+        if isinstance(self.request, BoundImageRequest) and carries_rpc(
+            raw_request, _IMAGE_SUBMIT_WIRE_RPCS | {IMAGE_SUBMIT_RPC}
+        ):
+            self.observed.append(raw_request)
         if not carries_rpc(raw_request, _IMAGE_SUBMIT_WIRE_RPCS):
             return
         self.submits += 1
@@ -801,6 +835,8 @@ class _StatusWire:
             # shortcut: a run of several submits, all refused, still waits out its budget;
             # upgrade by matching replies to requests when two submits are measured.
             undecided = not self.submit_reply_read and self.submits == 1
+            if is_submit_rpc:
+                self._require_matching_submit(response)
             records = _status_records(text, self.request, undecided)
         except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
             if result.done() or self.body_lost.done():
@@ -859,6 +895,10 @@ def ogiz0b_reply_images(text: str, request: GenerateImageRequest) -> list[Genera
         if rpcid == IMAGE_SUBMIT_RPC
         for record in image_records(rpcid, payload)
     ]
+    if isinstance(request, BoundImageRequest) and any(
+        record.project_id != request.project_id for record in records
+    ):
+        raise _outcome_unknown("Image reply did not match the requested project")
     if not records:
         log.warning(
             "migrated.image_submit_unparsed_reply",
@@ -1204,12 +1244,12 @@ class SubmitObserveMixin(MentionMixin):
             url = str(getattr(response, "url", ""))
             if IMAGE_SUBMIT_RPC not in url_rpcids(url) or result.done() or body_lost.done():
                 return
-            status = int(getattr(response, "status", 0) or 0)
-            if status != 200:
+            code = int(getattr(response, "status", 0) or 0)
+            if code != 200:
                 result.set_exception(
                     WireFormatError(
-                        detail=f"migrated image submit answered HTTP {status}",
-                        status=status,
+                        detail=f"migrated image submit answered HTTP {code}",
+                        status=code,
                         route=f"batchexecute:{IMAGE_SUBMIT_RPC}",
                     )
                 )
@@ -1221,7 +1261,7 @@ class SubmitObserveMixin(MentionMixin):
                 body_lost.set_result(None)
                 return
             try:
-                images = ogiz0b_reply_images(text, request)
+                images = status.legacy_reply(response, text)
             except Exception as exc:  # noqa: BLE001 - delivered through the waiting future
                 result.set_exception(exc)
                 return
@@ -1315,7 +1355,7 @@ class SubmitObserveMixin(MentionMixin):
                         f"migrated host: no {IMAGE_SUBMIT_RPC} or {IMAGE_STATUS_RPC} image "
                         f"result within {IMAGE_REPLY_BUDGET_S:.0f}s of clicking submit"
                     )
-                return result.result()
+                return status.confirmed_images()
         finally:
             # Consume the future's exception even on the paths that never read it
             # (a route error raised first, a timeout): otherwise asyncio logs
