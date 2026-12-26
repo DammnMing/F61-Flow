@@ -86,9 +86,15 @@ def test_lifecycle():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 进程树")
-def test_hidden_tree_and_idle_release():
+def test_hidden_tree_and_idle_release(monkeypatch):
+    from unittest.mock import Mock
+
+    from gflow_cli import f61_runtime_win as win
     from gflow_cli.f61_runtime_win import attach, read_process
 
+    desktop = Mock()
+    desktop.GetForegroundWindow.return_value = None
+    monkeypatch.setattr(win, "_user", desktop)
     script = """
 import subprocess, sys
 with subprocess.Popen([sys.executable, '-I', '-c', 'print(1, flush=True); input()'],
@@ -121,6 +127,8 @@ with subprocess.Popen([sys.executable, '-I', '-c', 'print(1, flush=True); input(
             p.communicate(b"\n", timeout=10)
     session.observe("release", 4)
     end = monitor.sample("exit")
+    assert desktop.GetForegroundWindow.call_count == 2
+    assert row.focused is None and end.focused is None
     assert p.returncode == 0 and end.root_alive is False and end.descendants == 0
 
 
@@ -203,3 +211,14 @@ def test_candidate_replaced_after_snapshot_is_missing():
     assert missing.failures == 1 and missing.rss is None and missing.focused is None
     end = monitor.sample("exit")
     assert end.cpu_seconds == 0 and end.peak_rss == 10 and end.focus_entries == 0
+
+
+def test_unattributed_reuse_interrupts_idle_timer():
+    session = Session(idle_seconds=10)
+    session.observe("start", 0, "a")
+    session.observe("idle", 1)
+    session.observe("reuse", 9)
+    session.observe("idle", 10)
+    assert session.invalid_reuses == 1 and session.reuses == 0
+    assert not session.release_due(11)
+    assert session.release_due(20)

@@ -177,8 +177,8 @@ class Session:
         elif event == "reuse":
             if not self._open or not task_key:
                 self.invalid_reuses += 1
-                return
-            self.reuses += 1
+            else:
+                self.reuses += 1
         elif event in ("start", "restart"):
             self._open = True
             self.starts += 1
