@@ -176,3 +176,59 @@ async def test_disabled_owner_and_protected_project(files):
         with rebuild(SCOPE, files, {KEY: {B.account}}) as second:
             assert len(second.jobs(B)) == 3
             assert len(second.jobs(A)) == 1
+
+
+@pytest.mark.parametrize("candidates", [set(), {A.account, B.account}, {"?"}])
+def test_first_freeze_survives_new_evidence(files, candidates):
+    with rebuild(SCOPE, files, {KEY: candidates}) as first:
+        with rebuild(SCOPE, [], {KEY: {B.account}}, base=first) as second:
+            assert second.unassigned() == [KEY]
+            second.assign(*KEY, B.account)
+            assert len(second.jobs(B)) == 3
+
+
+def test_pending_jobs_unchanged(files):
+    with rebuild(SCOPE, files, OWN) as idx:
+        with idx.db:
+            idx.db.execute("UPDATE sync_jobs SET status='pending'")
+            idx.db.execute("""INSERT INTO asset_history(account,project,hash,action,status)
+                SELECT account,project,hash,'upload','pending' FROM sync_jobs""")
+        with rebuild(SCOPE, [], {}, base=idx) as replay:
+            assert dump(replay) == dump(idx)
+        paused = replace(SCOPE, paused_accounts=frozenset({B.account, C.account}))
+        with (
+            rebuild(paused, [], {}, base=idx) as held,
+            rebuild(SCOPE, [], {}, base=held) as resumed,
+        ):
+            assert dump(resumed) == dump(idx)
+
+
+@pytest.mark.parametrize("status", ["filing", "pending"])
+async def test_unsettled_location(files, status):
+    with rebuild(SCOPE, files, OWN) as idx:
+        with idx.transaction():
+            idx.track(A, files[1].source.sha256, "i", "m", "", "upload")
+            idx.db.execute("INSERT INTO locations VALUES(?,?,?,'[]',?)", (*A, "m", status))
+        report = await inspect_target(SCOPE, idx, A, {"m": Entry("i", "m", "")}, migrate=["m"])
+        assert not report.cleanup
+        assert report.exclude["m"] == "frozen"
+
+
+@pytest.mark.parametrize("phase", ["moving", "undoing"])
+async def test_in_progress_report_only(files, phase):
+    with rebuild(SCOPE, files, OWN) as idx:
+        h = files[1].source.sha256
+        with idx.transaction():
+            idx.track(A, h, "i", "m", "", "upload")
+            idx.db.execute("INSERT INTO plans VALUES('x',?,?,'{}',?)", (*A, phase))
+            idx.db.execute(
+                """INSERT INTO asset_history(account,project,hash,action,item,media,status)
+                VALUES(?,?,?,'restore','i','m','pending')""",
+                (*A, h),
+            )
+        before = dump(idx)
+        report = await inspect_target(SCOPE, idx, A, {"m": Entry("i", "m", "")})
+        assert report.recovery == {"m": "observed"}
+        assert not report.cleanup and not report.plan
+        assert report.exclude == {"m": phase}
+        assert dump(idx) == before

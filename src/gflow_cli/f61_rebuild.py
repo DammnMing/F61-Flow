@@ -55,7 +55,13 @@ def rebuild(
     active = scope.active()
     with _copy(base) as idx:
         with idx.db:
-            idx.db.execute("UPDATE accounts SET enabled=0")
+            # configure 每次都会重新规划，不能临时禁用仍在范围内的账号。
+            disabled = [
+                (r[0],)
+                for r in idx.db.execute("SELECT account FROM accounts")
+                if r[0] not in active
+            ]
+            idx.db.executemany("UPDATE accounts SET enabled=0 WHERE account=?", disabled)
         for t in sorted(active.values()):
             idx.configure(t, enabled=True, authorized=True)
         with idx.transaction():
@@ -74,8 +80,12 @@ def rebuild(
                 account = next(iter(evidence)) if len(evidence) == 1 else None
                 if account not in active and account != previous:
                     account = None
-                if account != previous:
+                if account != previous or (key in owners and assigned is None):
                     idx.assign(style, color, account)
+            # 暂停后重新启用时，旧意图仍需对账，不能被重新排为待上传。
+            idx.db.execute("""UPDATE sync_jobs SET status='pending' WHERE status='queued'
+                AND EXISTS (SELECT 1 FROM asset_history h WHERE h.status='pending' AND
+                (h.account,h.project,h.hash)=(sync_jobs.account,sync_jobs.project,sync_jobs.hash))""")
         yield idx
 
 
@@ -134,6 +144,14 @@ def _audit(
         WHERE role!='common' AND (account IS NULL OR enabled IS NOT 1
         OR authorized IS NOT 1)""")
     }
+    filing = {
+        r[0]
+        for r in idx.db.execute(
+            "SELECT media FROM locations WHERE account=? AND project=? "
+            "AND status IN ('filing','pending')",
+            snap.target,
+        )
+    }
     for r in records:
         m, h = r["media"], r["hash"]
         e = snap.rows.get(m)
@@ -144,6 +162,9 @@ def _audit(
             snap.rows.pop(m, None)
         elif e.trash != (r["state"] in ("trash", "retired")) or (not e.trash and not e.selectable):
             issues[m] = "state"
+            frozen.add(h)
+        elif m in filing:
+            issues[m] = "filing"
             frozen.add(h)
         elif r["source"] not in ("upload", "receipt"):
             issues[m] = "source"
@@ -176,6 +197,15 @@ async def inspect_target(
     ) != len(snap.rows):
         raise ValueError("快照编号不唯一或不匹配")
     with _copy(index) as idx:
+        running = idx.db.execute(
+            """SELECT digest,status FROM plans WHERE account=? AND project=?
+            AND status IN ('moving','undoing')""",
+            target,
+        ).fetchone()
+        if running:
+            idx.require(target, plan=running["digest"])
+            excluded = dict.fromkeys(snap.rows, str(running["status"]))
+            return Report({}, [], excluded, _recovery(idx, snap), {})
         idx.require(target)
         sync = Sync(idx, snap)
         plan = await sync.inventory()
