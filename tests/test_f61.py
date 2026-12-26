@@ -661,3 +661,17 @@ async def test_complete_receipt_repairs_interrupted_ledger(setup, monkeypatch):
             await f61.run_batch(batch, s.root, authorized=2)
     assert await f61.run_batch(batch, s.root, authorized=1) == 1
     assert s.calls == ["衣服0", "衣服1"]
+
+
+async def test_duplicate_ledger_media_never_published(setup):
+    from gflow_cli.errors import ConfigurationError
+    from gflow_cli.f61_resident import AccountLedger
+
+    batch = f61.Batch.model_validate(setup.data)
+    prior = AccountLedger(get_settings().home, batch.account_sha256, "mcp:prior")
+    prior.begin()
+    prior.finish("0")
+    with pytest.raises(ConfigurationError):
+        await f61.run_batch(batch, setup.root, authorized=2)
+    assert not list(setup.root.glob("*/receipt*.json"))
+    assert prior.blocked()

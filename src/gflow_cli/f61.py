@@ -352,6 +352,8 @@ async def _one(
                 download_attempts=attempts,
             )
         )
+        # The pending row keeps the account locked through indexed verification too.
+        ledger.reconcile(receipt.media, run, validate_only=True)
         target.rename(folder / receipt.file)
         indexed = prepared is not None
         _save(

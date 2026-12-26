@@ -277,3 +277,26 @@ async def test_cancelled_waiter_closes_under_lock():
         await pending
     client.__aexit__.assert_awaited_once()
     assert not lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_ordinary_image_rechecks_before_submit(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from gflow_cli.api.dto import GenerationCheckpoint
+    from gflow_cli.f61_resident import image_scope
+
+    profile = tmp_path / "demo"
+    profile.mkdir()
+    owner = "demo@example.org"
+    (profile / ".gflow_account").write_text(owner)
+    task = SimpleNamespace(task_type="t2i", task_id="abc", payload={})
+    observe = Mock()
+    async with image_scope(
+        None, task, profile, "p", 0, None, None, tmp_path, observe, AsyncMock()
+    ) as (_, track, _receipt):
+        AccountLedger(tmp_path, owner, "other").begin()
+        with pytest.raises(ConfigurationError):
+            track(GenerationCheckpoint("submit_attempted"))
+        observe.assert_not_called()

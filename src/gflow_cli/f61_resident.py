@@ -82,7 +82,7 @@ class AccountLedger:
             )
 
     def reconcile(self, media: str, evidence: str, *, validate_only: bool = False) -> None:
-        if not self.path.exists():
+        if not self.path.exists() and not validate_only:
             return
         with self._transaction() as db:
             row = db.execute(
@@ -90,6 +90,8 @@ class AccountLedger:
                 (self.owner, self.key),
             ).fetchone()
             if row is None:
+                if validate_only:
+                    raise ConfigurationError(detail="缺少本次提交记录，请对账。")
                 return
             digest = sha256(media.encode()).hexdigest()
             if row[1] != evidence or row[0] not in (None, digest):
@@ -191,6 +193,17 @@ class ProfileLock(asyncio.Lock):
             raise
 
 
+def _guard_submit(
+    ledger: AccountLedger | None, observe: GenerationCheckpointObserver
+) -> GenerationCheckpointObserver:
+    def guard(cp: GenerationCheckpoint) -> None:
+        if cp.phase == "submit_attempted" and ledger and ledger.path.exists():
+            ledger.check()
+        observe(cp)
+
+    return guard
+
+
 @asynccontextmanager
 async def image_scope(
     group: Resident | None,
@@ -228,7 +241,7 @@ async def image_scope(
         await group.close()
     if not ledger or not eligible:
         async with candidate as client:
-            yield client, observe, None
+            yield client, _guard_submit(ledger, observe), None
         return
 
     result: list[str] = []
