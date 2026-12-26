@@ -12,3 +12,52 @@
 | 批次结束 | 复核会话，记录耗时、重试、焦点变化及人工干预。完成项重放时校验后跳过。 |
 
 离线测试与真实平台记录分列。真实验收要求同批十个不同款色，每款一张，三图顺序可核查，无串款、重复提交或浏览器重启。缺项按实际数量记录。成图只进入待验收目录，公开报告只含汇总。
+
+## 从仓库运行
+
+在开发环境执行 `uv sync --frozen --extra dev`，使用该虚拟环境的 Python。需要已有登录配置、可用的 Chrome 和已授权的 Flow 项目。此模块使用开发环境已有的 Pillow。没有新增 CLI 命令、MCP 工具或后台服务，也不写入上游任务队列。
+
+在仓库外准备 UTF-8 JSON 清单。下面是一款的结构示意，占位值需替换。账号摘要按配置中保存的邮箱原文（去掉首尾空白）计算，文件摘要按原始字节计算，均使用小写 SHA-256。清单包含敏感资料，不能公开。
+
+```json
+{
+  "profile": "demo",
+  "account_sha256": "<授权账号摘要>",
+  "project": "<已有项目的 UUID>",
+  "jobs": [
+    {
+      "key": "sample-01",
+      "version": "v1",
+      "prompt_version": "v1",
+      "prompt": "按人台、正面、背面制作横向四视图。",
+      "mannequin": {"path": "<人台绝对路径>", "sha256": "<文件摘要>"},
+      "front": {"path": "<正面绝对路径>", "sha256": "<文件摘要>"},
+      "back": {"path": "<背面绝对路径>", "sha256": "<文件摘要>"}
+    }
+  ]
+}
+```
+
+每批 1 至 10 款，键为 1 至 64 位英文字母、数字、下划线或连字符，大小写不能用于区分款色。三图须为可解码的 PNG、JPEG 或 WebP。批内不接受重复的正背面组合。固定使用 Nano Banana 3（`BELUGA_THINKING_MED`）、高思考、16:9，每款一张。
+
+```python
+import asyncio
+from pathlib import Path
+
+from gflow_cli.f61 import Batch, run_batch
+
+source = Path("/private/batch.json")
+batch = Batch.model_validate_json(source.read_bytes())
+result = asyncio.run(run_batch(batch, source.parent / "待验收", authorized=0))
+```
+
+默认授权为零。有待生成项时，上例会在联网前抛出异常。确认账号、项目、素材使用权、剩余配额和历史任务后，才将 `authorized` 设为本次允许新增的张数。超出授权会拒绝整批执行。余额读取用于检查会话，不能换算成图片日限额。客户端可能打开前台窗口，启动后先空闲两分钟。
+
+返回值是本次新增张数。每次运行的 `run-*` 目录记录进程、会话和结束状态。每款的 `job-*` 目录保存意图、提交检查点、媒体编号、成图及回执。保留同一个私有根目录及完整记录，重放时才可校验并跳过完成项。更换目录或任务键可能导致重复提交。
+
+异常和取消会向调用方传播。遇到未决记录、输入冲突、平台拒绝或输出损坏时，停止并核对项目历史、检查点和本地文件。不要删锁重跑。首轮没有自动补取或跨目录防重。生成成功仍需人工检查细节。
+
+## 复核
+
+- 离线运行 `python -m pytest -q tests/test_f61.py`。
+- 真实验收需单独设置 `GFLOW_CLI_E2E_PROFILE`、`F61_ACCEPTANCE_MANIFEST`，明确授权后设置 `F61_AUTHORIZE_IMAGES=10`。执行 `python -m pytest -m e2e tests/e2e/test_f61_resident_bdd.py`。这是实际生成操作。使用专用的仓库外清单目录，另行记录前台变化和人工干预。十份回执全部通过后，再以零授权复核。
