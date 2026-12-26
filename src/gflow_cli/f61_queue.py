@@ -8,7 +8,14 @@ from collections import defaultdict
 from hashlib import sha256
 from typing import TYPE_CHECKING, Self
 
-from pydantic import BaseModel, ConfigDict, NonNegativeInt, PositiveFloat, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    NonNegativeInt,
+    PositiveFloat,
+    PositiveInt,
+    model_validator,
+)
 
 from gflow_cli.f61 import Batch, Job, _preflight, _Receipt, _save, _validate_job, run_batch
 from gflow_cli.f61_assets import Index, Target
@@ -52,10 +59,10 @@ class Queue(BaseModel):
         if pending and tuple(pending) != batch.jobs[-len(pending) :]:
             raise ValueError("回执顺序异常，请对账")
         t = Target(batch.account_sha256, str(batch.project))
-        runs: dict[str, set[str]] = defaultdict(set)
+        runs: dict[str, dict[str, int]] = defaultdict(dict)
         for job in batch.jobs[: len(batch.jobs) - len(pending)]:
-            run = _check_finished(index, t, batch, job, root)
-            runs[f"run-{run}"].add(f"after-{job.key}.json")
+            receipt = _check_finished(index, t, batch, job, root)
+            runs[f"run-{receipt.run}"][f"after-{job.key}.json"] = receipt.pid
         _check_runs(root, runs)
         for job in pending:
             style, color = _validate_job(index, t, batch, job)
@@ -79,27 +86,44 @@ class _Closed(BaseModel):
     generated: NonNegativeInt
 
 
-def _check_runs(root: Path, runs: dict[str, set[str]]) -> None:
+class _After(BaseModel):
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+    time: PositiveFloat
+    pid: PositiveInt
+    generation: NonNegativeInt
+
+
+def _check_runs(root: Path, runs: dict[str, dict[str, int]]) -> None:
     """每份回执必须属于已关闭的一段。单独准备素材的运行生成数为零。"""
     for folder in root.glob("run-*"):
         try:
             closed = _Closed.model_validate_json((folder / "closed.json").read_bytes())
         except (OSError, ValueError) as exc:
             raise ValueError("上次运行未正常结束，请对账") from exc
-        expected = runs.pop(folder.name, set())
+        expected = runs.pop(folder.name, {})
         if (
             (folder / "paused.json").exists()
             or closed.generated != len(expected)
-            or {p.name for p in folder.glob("after-*.json") if p.is_file()} != expected
+            or len(set(expected.values())) > 1
+            or {p.name for p in folder.glob("after-*.json") if p.is_file()} != expected.keys()
         ):
             raise ValueError("运行记录与回执不符，请对账")
+        previous = 0.0
+        for name, pid in expected.items():
+            try:
+                event = _After.model_validate_json((folder / name).read_bytes())
+            except (OSError, ValueError) as exc:
+                raise ValueError("逐款结束记录损坏，请对账") from exc
+            if event.pid != pid or event.generation or not previous <= event.time <= closed.time:
+                raise ValueError("逐款结束记录与会话不符，请对账")
+            previous = event.time
     if runs:
         raise ValueError("回执所属运行缺失，请对账")
 
 
 def _check_references(index: Index, t: Target, job: Job, receipt: _Receipt | None = None) -> None:
     rows = index.db.execute(
-        """SELECT u.slot,u.media,u.status,c.hash,c.active,c.state FROM uses u
+        """SELECT u.task,u.slot,u.media,u.status,c.hash,c.active,c.state FROM uses u
         LEFT JOIN cloud_assets c USING(account,project,media)
         WHERE u.account=? AND u.project=? AND u.task=? COLLATE NOCASE ORDER BY u.slot""",
         (*t, job.key),
@@ -115,7 +139,7 @@ def _check_references(index: Index, t: Target, job: Job, receipt: _Receipt | Non
     if len(rows) != 3:
         raise ValueError("三图引用不完整，请对账")
     for i, (row, ref) in enumerate(zip(rows, job.refs, strict=True)):
-        if row["slot"] != i or row["hash"] != ref.sha256:
+        if row["task"] != job.key or row["slot"] != i or row["hash"] != ref.sha256:
             raise ValueError("三图引用错位，请对账")
         if receipt:
             if row["status"] != "done" or row["media"] != receipt.reference_ids[i]:
@@ -124,7 +148,7 @@ def _check_references(index: Index, t: Target, job: Job, receipt: _Receipt | Non
             raise ValueError("待执行引用状态异常，请对账")
 
 
-def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path) -> str:
+def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path) -> _Receipt:
     """预检已核实文件、回执与成图编号。续跑前再核对任务、三图和正式请求。"""
     folder = root.resolve() / f"job-{job.key.lower()}"
     if (folder / "receipt.pending.json").exists():
@@ -132,7 +156,7 @@ def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path)
     intent = sha256(json.dumps(batch.intent(job), sort_keys=True).encode()).hexdigest()
     args = (*t, job.key)
     task = index.db.execute(
-        "SELECT intent,status FROM tasks WHERE account=? AND project=? AND task=?", args
+        "SELECT task,intent,status FROM tasks WHERE account=? AND project=? AND task=?", args
     ).fetchone()
     result = index.result(t, job.key)
     try:
@@ -143,8 +167,9 @@ def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path)
         raise ValueError("缺少有效提交记录，请对账") from exc
     if (
         not task
-        or tuple(task) != (intent, "done")
+        or tuple(task) != (job.key, intent, "done")
         or not result
+        or result["task"] != job.key
         or result["receipt"] != str(folder / "receipt.json")
         or result["version"] != job.version
         or not valid_wire
@@ -157,7 +182,7 @@ def _check_finished(index: Index, t: Target, batch: Batch, job: Job, root: Path)
     ):
         raise ValueError("已完成任务与索引或提交记录冲突，请对账")
     _check_references(index, t, job, receipt)
-    return receipt.run
+    return receipt
 
 
 async def run_segment(queue: Queue, root: Path, index: Index, *, limit: int = 0) -> int:

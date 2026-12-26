@@ -549,6 +549,11 @@ async def test_flow_adapter(setup, monkeypatch):
 
 def _check_segment_conflicts(root, restored, db):
     for change in (
+        "UPDATE uses SET task='X2' WHERE task='x2'",
+        "UPDATE uses SET task='X2' WHERE task='x2' AND slot=1",
+        "UPDATE uses SET task='X0' WHERE task='x0'",
+        "UPDATE tasks SET task='X0' WHERE task='x0'",
+        "UPDATE results SET task='X0' WHERE task='x0'",
         "UPDATE uses SET status='done' WHERE task='x2' AND slot=1",
         "UPDATE uses SET slot=3 WHERE task='x2' AND slot=1",
         "UPDATE uses SET status='prepared' WHERE task='x0' AND slot=1",
@@ -586,6 +591,14 @@ def _check_segment_conflicts(root, restored, db):
         restored.remaining(root, db)
     path.write_bytes(data)
     run = root / ("run-" + receipt["run"])
+    after = run / "after-x0.json"
+    original = after.read_bytes()
+    event = json.loads(original)
+    for changed in (None, {"pid": 99}, {"generation": 1}, {"time": 0}, {"time": 1e20}):
+        after.write_text(json.dumps({**event, **changed}) if changed else "", encoding="utf8")
+        with pytest.raises(ValueError, match="对账"):
+            restored.remaining(root, db)
+    after.write_bytes(original)
     closed = run / "closed.json"
     original = closed.read_bytes()
     for data in (
