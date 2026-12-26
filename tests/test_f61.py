@@ -19,14 +19,14 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, request):
     root = tmp_path / "待验收"
     profile = get_settings().profile_subdir("demo")
     profile.mkdir(parents=True)
     email = "sample@example.org"
     (profile / ".gflow_account").write_text(email)
     jobs = []
-    for i in range(2):
+    for i in range(getattr(request, "param", 2)):
         row = dict(key=f"x{i}", version="1", prompt=f"衣服{i}", prompt_version="2")
         for j, role in enumerate(("mannequin", "front", "back")):
             path = tmp_path / f"{i}-{j}.png"
@@ -363,7 +363,11 @@ async def test_register_conflict_keeps_original_assignment(setup):
     db.close()
 
 
-@pytest.mark.parametrize("mismatch", [False, True, "disabled", "reassigned"])
+@pytest.mark.parametrize(
+    ("setup", "mismatch"),
+    [(2, False), (2, True), (2, "disabled"), (2, "reassigned"), (5, "segmented")],
+    indirect=["setup"],
+)
 async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
     from gflow_cli import f61_cloud as fc
     from gflow_cli.f61_assets import Index, Target
@@ -403,7 +407,7 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
         req.on_bound(ids, [])
         req.report("wire", {"ids": ids, "intercepted": False})
         media, workflow = str(uuid4()), str(uuid4())
-        add(media, workflow, "成图", ids[::-1] if mismatch else ids)
+        add(media, workflow, "成图", ids[::-1] if mismatch is True else ids)
         on_checkpoint(
             GenerationCheckpoint("remote_started", media_ids=(media,), workflow_ids=(workflow,))
         )
@@ -420,6 +424,47 @@ async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
         return path
 
     s.client.download_image.side_effect = download
+    if mismatch == "segmented":
+        from gflow_cli.f61_queue import Queue, run_segment
+
+        queue = Queue(approved=batch, held=tuple(f"waiting{i}" for i in range(6)))
+        queue.freeze(s.root)
+        assert await f61.prepare_batch(batch, s.root, db, uploads=15) == 15
+        cloud.upload.reset_mock()
+        assert await run_segment(queue, s.root, db, limit=2) == 2
+        db.close()
+        db = Index(s.tmp_path / "full.db")
+        restored = Queue.load(s.root)
+        assert restored.remaining(s.root, db) == list(batch.jobs[2:])
+        for change in (
+            "UPDATE tasks SET status='pending' WHERE task='x0'",
+            "DELETE FROM uses WHERE task='x0' AND slot=1",
+            "UPDATE results SET receipt='other' WHERE task='x0'",
+        ):
+            db.db.execute(change)
+            with pytest.raises(ValueError, match="对账"):
+                restored.remaining(s.root, db)
+            db.db.rollback()
+        wire = s.root / "job-x0" / "wire.json"
+        saved = wire.read_bytes()
+        for damaged in ('{"ids": [], "intercepted": false}', "null", "{"):
+            wire.write_text(damaged, encoding="utf8")
+            with pytest.raises(ValueError, match="对账"):
+                restored.remaining(s.root, db)
+        wire.write_bytes(saved)
+        assert await run_segment(restored, s.root, db, limit=3) == 3
+        assert [call.kwargs["req"].prompt for call in s.client.generate_image.await_args_list] == [
+            j.prompt for j in batch.jobs
+        ]
+        sessions = s.factory.call_count
+        assert await run_segment(restored, s.root, db) == 0
+        assert s.factory.call_count == sessions
+        cloud.upload.assert_not_awaited()
+        assert s.client.generate_image.await_count == 5
+        assert s.client.download_image.await_count == 5
+        assert all(db.result(t, key) is None for key in queue.held)
+        db.close()
+        return
     if mismatch in ("disabled", "reassigned"):
 
         async def revoke():
