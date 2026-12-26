@@ -251,7 +251,7 @@ async def test_changed_owner_before_submit(batch):
         **options, keys=keys, previous=first, sequence=1, sample=sample(), submit=submit
     )
     assert calls == ["item-0"] and results == {"item-0": "done", "item-1": "error"}
-    assert queue.status("item-1") == "claimed"
+    assert queue.status("item-1") == "pending"
 
 
 async def test_duplicate_across_batches(batch):
@@ -275,7 +275,9 @@ async def test_duplicate_across_batches(batch):
     assert results == {"item-2": "done", "item-1": "done"}
 
 
-@pytest.mark.parametrize("status", ["blocked", "pending", "filing", "item", "media"])
+@pytest.mark.parametrize(
+    "status", ["blocked", "pending", "filing", "item", "media", "revoked", "moving", "copy"]
+)
 @pytest.mark.parametrize("late", [False, True])
 async def test_unresolved_asset(batch, status, late):
     queue, options = batch
@@ -284,7 +286,16 @@ async def test_unresolved_asset(batch, status, late):
 
     def block():
         with index.transaction():
-            if status in ("item", "media"):
+            if status == "revoked":
+                index.db.execute("UPDATE accounts SET authorized=0 WHERE account=?", (B.account,))
+            elif status == "moving":
+                index.db.execute(
+                    "INSERT INTO plans VALUES(?,?,?,?,?)", ("plan", *B, "{}", "moving")
+                )
+            elif status == "copy":
+                index.track(B, options["common"], "new-item", "new-media", "", "receipt")
+                index.select(B, options["common"], "new-media")
+            elif status in ("item", "media"):
                 sql = {
                     "item": "UPDATE cloud_assets SET item='changed' WHERE account=? AND hash=?",
                     "media": "UPDATE cloud_assets SET media='changed' WHERE account=? AND hash=?",
@@ -315,7 +326,7 @@ async def test_unresolved_asset(batch, status, late):
     )
     await dispatch(**options, keys=keys, previous=first, sequence=1, sample=sample(), submit=submit)
     assert calls == [A]
-    assert queue.status("item-1") == ("claimed" if late else "ready")
+    assert queue.status("item-1") == ("pending" if late else "ready")
 
 
 async def test_audit_identity_conflict(batch):

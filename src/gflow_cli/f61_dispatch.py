@@ -133,10 +133,15 @@ async def dispatch(
         if target not in _owners(index, queue.entry(key), common, reports):
             raise ValueError("领取后素材归属变化，停止提交")
 
+    async def checked_submit(key: str, target: Target) -> str:
+        # 队列分别调度预检和提交，两次回调之间其他账号可能更新索引。
+        await prepare(key, target)
+        return await submit(key, target)
+
     async def run(key: str, target: Target) -> str:
         try:
             return await queue.execute(
-                key, target, prepare=prepare, submit=submit, download=download
+                key, target, prepare=prepare, submit=checked_submit, download=download
             )
         except Exception:
             # 单个账号结果未明不取消其他账号，也不在调度层重发。
