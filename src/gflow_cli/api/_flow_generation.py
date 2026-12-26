@@ -404,8 +404,11 @@ class GenerationSurface(WorkspaceSurface):
         out_path: Path,
         *,
         output_root: Path | None = None,
+        on_attempt: Callable[[], None] | None = None,
     ) -> AnyPath:
         """Download a generated image's signed ``fifeUrl`` to local disk or cloud storage.
+
+        ``on_attempt`` runs just before every download GET, including CDN retries.
 
         Distinct from :meth:`download`: ``fifeUrl`` is already a fully
         qualified signed CDN URL on ``flow-content.google`` (carrying
@@ -434,6 +437,8 @@ class GenerationSurface(WorkspaceSurface):
         async def attempt() -> Any:
             page = await self._checkout_page()
             try:
+                if on_attempt is not None:
+                    on_attempt()
                 return await page.request.get(image.fife_url, max_redirects=2, timeout=120_000)
             finally:
                 self._checkin_page(page)

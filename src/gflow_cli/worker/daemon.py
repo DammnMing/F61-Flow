@@ -732,15 +732,14 @@ class FlowWorker:
                                     else:
                                         target = numbered_path(output_file, i)
                                     _ensure_post_gen_output_parent(target, output_root=out_dir)
+                                    saved = await client.download_image(
+                                        img, target, output_root=out_dir
+                                    )
                                 else:
                                     target = image_output_path(
                                         settings.output_dir, job_id=img.media_name, index=i
                                     )
-                                saved = await client.download_image(
-                                    img,
-                                    target,
-                                    **({"output_root": out_dir} if output_file is not None else {}),
-                                )
+                                    saved = await client.download_image(img, target)
                                 saved_paths.append(saved)
                         except BaseException as exc:
                             # #1477: some files saved -> a partial result; the task completes.

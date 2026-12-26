@@ -21,6 +21,7 @@ Key wire-format observations:
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -829,6 +830,14 @@ class GenerateImageRequest:
             raise ValueError(
                 msg,
             )
+
+
+@dataclass(frozen=True, kw_only=True)
+class BoundImageRequest(GenerateImageRequest):
+    """Require the UI to confirm the uploads before clicking and correlate the status reply."""
+
+    project_id: str
+    on_bound: Callable[[tuple[str, ...], list[dict[str, str]]], None]
 
 
 def _client_context(*, project_id: str, recaptcha_token: str, session_id: str) -> dict[str, Any]:

@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from gflow_cli.api.image import GenerateImageRequest
+from gflow_cli.api.image import BoundImageRequest, GenerateImageRequest
 from gflow_cli.api.transports import _mc_submit_observe
 from gflow_cli.api.transports._mc_common import IMAGE_STATUS_SUBMIT_RPC, SubmitWatch
 from gflow_cli.api.transports._mc_submit_observe import status_reply_images
@@ -23,12 +23,14 @@ from gflow_cli.api.transports.migrated_composer import MigratedComposer
 from gflow_cli.errors import (
     ModelQuotaReachedError,
     TransportTimeoutError,
+    UiSelectorDriftError,
     WafRejectionError,
     WireFormatError,
 )
 from tests.api.transports.test_migrated_composer import (
     LOST_BODY,
     FakePage,
+    FakeRequest,
     FakeResponse,
     _batch_url,
     _frame,
@@ -544,3 +546,139 @@ async def test_a_refusal_with_two_submits_never_claims_nothing_was_charged(
         await MigratedComposer().submit_images_and_observe(page, _request())
 
     assert (raised.value.charged, raised.value.next_action) == ("maybe", "reconcile")
+
+
+@pytest.mark.parametrize("issue", ["none", "foreign", "unconfirmed", "lost"])
+async def test_bound_image_requires_its_project_and_submit_evidence(
+    short_budget: None, issue: str
+) -> None:
+    seen = []
+    request = BoundImageRequest(
+        prompt="a blue cup",
+        project_id=OTHER if issue == "foreign" else PROJECT,
+        on_bound=lambda ids, chips: seen.append(ids),
+    )
+    submit = _z9_reply(PROJECT) if issue == "unconfirmed" else _status("z9_submitted", "Z9cAtf")
+    page = _page(submit, _status("ifx_done"))
+    if issue == "lost":
+        page = _page((_batch_url("Z9cAtf"), LOST_BODY))
+    if issue == "none":
+        images = await MigratedComposer().submit_images_and_observe(page, request)
+        assert [image.media_name for image in images] == [MEDIA]
+    else:
+        with pytest.raises(TransportTimeoutError):
+            await MigratedComposer().submit_images_and_observe(page, request)
+    assert seen == [()]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_bound_status_in_same_batch_needs_independent_submit_evidence(
+    short_budget: None, confirmed: bool
+) -> None:
+    submit = [PROJECT, WORKFLOW] if confirmed else [PROJECT]
+    frames = [
+        ["wrb.fr", "Z9cAtf", json.dumps([[submit, 1]])],
+        ["wrb.fr", "iFxMud", json.dumps(FIXTURE["ifx_done"])],
+    ]
+    page = _page((_batch_url("Z9cAtf,iFxMud"), ")]}'\n\n10\n" + json.dumps(frames) + "\n"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+    page.scripted_request = ("Z9cAtf,iFxMud", "f.req=Z9cAtf")
+    run = MigratedComposer().submit_images_and_observe(page, request)
+    if confirmed:
+        assert [image.media_name for image in await run] == [MEDIA]
+    else:
+        with pytest.raises(TransportTimeoutError):
+            await run
+
+
+async def test_bound_chip_read_keeps_the_pre_click_submit_watch(
+    monkeypatch: pytest.MonkeyPatch, short_budget: None
+) -> None:
+    page = _page(_status("z9_submitted", "Z9cAtf"), _status("ifx_done"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+
+    async def read_chips(self: Any, target: FakePage) -> list[dict[str, str]]:
+        target._fire_request(_batch_url("Z9cAtf"))
+        return [{"reference_type": "media", "text": name} for name in ("a", "b", "c")]
+
+    monkeypatch.setattr(MigratedComposer, "read_chips", read_chips)
+    with SubmitWatch(page) as watch, pytest.raises(UiSelectorDriftError, match="did not click"):
+        await MigratedComposer().submit_images_and_observe(
+            page, request, before_click=lambda: watch.close_before_click(direct_command=False)
+        )
+    assert page.dom.submit_clicked == 0
+
+
+async def test_bound_repeated_submit_stops_even_with_one_finished_image(short_budget: None) -> None:
+    page = _page(_z9_reply(WORKFLOW, PROJECT), _z9_reply(OTHER, PROJECT), _status("ifx_done"))
+    _send_two_submits(page)
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+    with pytest.raises(TransportTimeoutError, match="multiple"):
+        await MigratedComposer().submit_images_and_observe(page, request)
+
+
+@pytest.mark.parametrize("issue", ["none", "foreign", "unseen", "unguarded", "unrelated"])
+async def test_bound_legacy_reply_must_match_the_guarded_submit(
+    issue: str, short_budget: None
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from tests.api.transports._ogiz0b import submit_body
+    from tests.api.transports.test_migrated_images import PROJECT as LEGACY_PROJECT
+
+    refs = (REF, OTHER, SECOND)
+    request = BoundImageRequest(
+        prompt="a blue cup",
+        project_id=PROJECT if issue == "foreign" else LEGACY_PROJECT,
+        on_bound=lambda *_: None,
+    )
+    page = _page()
+    url = _batch_url("ogiZ0b")
+    raw = FakeRequest(url, submit_body(media=refs))
+    response = FakeResponse(url, _image_frame())
+    response.request = FakeRequest(url, raw.post_data) if issue == "unrelated" else raw
+
+    async def install(predicate: Any, guard: Any) -> None:
+        async def deliver() -> None:
+            if issue != "unseen":
+                for handler in page.listeners("request"):
+                    handler(raw)
+                if issue != "unguarded":
+                    await guard(AsyncMock(), raw)
+            page._fire_response(response)
+
+        page._fire_submit = lambda: asyncio.create_task(deliver())
+
+    page.route = install
+    run = MigratedComposer().submit_images_and_observe(page, request, reference_ids=refs)
+    if issue == "none":
+        assert [image.media_name for image in await run] == [MEDIA]
+    else:
+        with pytest.raises(TransportTimeoutError):
+            await run
+
+
+async def test_bound_status_with_unrelated_submit_reply_stops(short_budget: None) -> None:
+    page = _page(_status("z9_submitted", "Z9cAtf"), _status("ifx_done"))
+    # Different URL, so the fake response does not carry the observed request.
+    page.scripted_request = ("Z9cAtf,another", "f.req=Z9cAtf")
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+    with pytest.raises(TransportTimeoutError, match="unrelated"):
+        await MigratedComposer().submit_images_and_observe(page, request)
+
+
+async def test_bound_duplicate_during_poll_cleanup_stops(
+    monkeypatch: pytest.MonkeyPatch, short_budget: None
+) -> None:
+    page = _page(_z9_reply(WORKFLOW, PROJECT), _status("ifx_done"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+
+    async def poll(target: FakePage, *args: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            target._fire_request(_batch_url("Z9cAtf"))
+
+    monkeypatch.setattr(_mc_submit_observe, "_poll_composer_error", poll)
+    with pytest.raises(TransportTimeoutError, match="multiple"):
+        await MigratedComposer().submit_images_and_observe(page, request)

@@ -422,8 +422,10 @@ class TestDownloadImage:
         client._page.request.get = AsyncMock(side_effect=fake_request_get)
 
         out_path = tmp_path / "out.png"
-        result = await client.download_image(_make_image(), out_path)
+        observer = MagicMock()
+        result = await client.download_image(_make_image(), out_path, on_attempt=observer)
 
+        observer.assert_called_once_with()
         assert result == out_path
         assert out_path.read_bytes() == payload
 
