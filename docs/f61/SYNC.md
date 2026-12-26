@@ -35,9 +35,11 @@
 
 ## 回收与恢复
 
+新上传须同时核对回执编号和本次随机文件名，允许客户端追加八位十六进制后缀。若编号在上传前已存在、名称不符或结果未明，保留待对账记录，不认领、不重传。后续按编号复用，不依赖文件名保持不变。
+
 1. **先盘点再确认。** 按账号、项目和源文件摘要核对历史回执与云端清单，区分有效、已回收和待核对的副本。预览列明保留项、拟回收项、原因、关联任务和排除项。只处理可追溯到本工具的参考图，排除成图、手动上传、来源不明、受保护及未完成或待对账任务依赖的素材。
 2. **逐张回收。** 确认具体清单后逐项复查，清单或依赖变化时暂停。记录原条目、媒体编号、集合编号与路径、操作意图和回读结果。日常去重每组保留至少一份有效副本。历史迁移如需回收最后一份，须单独确认并核实本地原图可读、摘要一致。迁移旧副本仅按回退清单恢复。
-3. **恢复后核对位置。** 核实原编号、回收标记及实际归属。已归位则跳过移动。原属集合的图片若回到根目录，按同一账号和项目中的原集合编号补归档并回读。目标缺失、层级冲突或位置异常时保留现状，标记待核对，不按同名猜测或重复上传。
+3. **恢复后核对位置。** 旧清单中的图片若已通过其他操作恢复或再次回收，原回退确认失效。恢复时核实原编号、回收标记及实际归属。已归位则跳过移动。原属集合的图片若回到根目录，按同一账号和项目中的原集合编号补归档并回读。目标缺失、层级冲突或位置异常时保留现状，标记待核对，不按同名猜测或重复上传。
 4. **不可逆操作。** 不回收整个集合。永久删除仅预留给后续独立评审，默认关闭，不接入同步、迁移或定时任务。未来如启用，须单独人工确认具体对象，回收授权不包含永久删除或清空回收站。保留期限未知，恢复以实时清单为准，不能依赖回收站保存唯一原件。
 
 ## 验收用例
@@ -47,3 +49,42 @@
 - [ ] 同图改名、多用途、同名异图、改版和切换项目均保持唯一性。旧任务晚到不会覆盖新版本。未启用原生文件夹时，仍可从逻辑目录准确找到对应项目和媒体。
 - [ ] 已同步的三图可直接被生成流程引用。存量与增量同步自身发出的生成请求均为零。离线模拟、隔离项目实测和实际全库操作分开记录。
 - [ ] 离线模拟清单变更、受保护项及迁移回退，验证未经确认零回收、迁移旧副本不被日常同步自动恢复。覆盖已归位、回到根目录、原集合缺失和重启重放，确保不重复移动、不误归档。集合回收、永久删除和清空请求均为零。
+
+## 从本地资产库调用
+
+模块只提供 Python 接口，不增加命令行、MCP、生产入库或生成队列。使用[首轮开发环境](RESIDENT.md)，把索引、输入、输出和清单放在仓库外的本机磁盘。沿用已核验登录邮箱的 SHA-256 作为账号标识，配置名不参与去重。邮箱变更需重新核验。空项目配置用空字符串表示待配置，全程不会新建项目。
+
+```python
+from pathlib import Path
+from gflow_cli.f61 import Batch, prepare_batch, run_batch
+from gflow_cli.f61_assets import Asset, Index, Target
+from gflow_cli.f61_cloud import register_batch, sync_pending
+
+private = Path("/private")
+batch = Batch.model_validate_json((private / "batch.json").read_bytes())
+target = Target(batch.account_sha256, str(batch.project))
+index = Index(private / "assets.db")
+index.configure(target, enabled=True, authorized=True)
+register_batch(index, batch)
+```
+
+上例是将已授权的首轮格式清单登记到**本地**。使用款色键作为款号，颜色为“默认”，版本序号为 1。已有不同分配时停止。实际业务入库可直接调用以下接口，分别在入库进程和后台进程打开同一数据库，用完调用 `index.close()`。
+
+- `index.ingest([Asset(job.front, "front", style, color, version, revision), ...])` 在一个事务中登记本批源文件、分类和同步待办。用途为 `common`、`front` 或 `back`。正背面使用相同款号、颜色和版本。每次改版提高整数序号 `revision`，旧事件不会取代新版本。同一版本只允许路径变化。
+- `index.scan(path)` 接收 UTF-8 JSON 数组，每项为上述六个同名字段，首字段 `source` 使用首轮参考图的路径和摘要结构。可重复扫描。用 `index.find(style, color, version, role)` 查找本地来源和各目标有效编号。
+- `index.unassigned()` 列出待分配款色。用 `index.assign(style, color, target.account)` 分配或改派，传入 `None` 撤销。切换项目或禁用时再次调用 `configure`。通用素材按各账号独立建待办。
+- 后台由调用方单独启动，按单账号串行执行 `await sync_pending(index, batch.profile, target, private, uploads=0)`。默认只核验，允许上传时传入明确上限。需要按需恢复日常回收副本时指定 `restore=True`。结果不明时核查同步任务和操作记录，不要删库重试。
+- `await prepare_batch(batch, private / "review", index, uploads=0)` 仅准备待生成任务的三图。生成时继续使用同一根目录，调用 `await run_batch(batch, private / "review", index=index, authorized=0)`。上传上限与生成上限各自独立，均默认为零。准备和生成均要求款色已有唯一有效分配。成图关联可用 `index.result(target, job.key)` 查询，验收初始状态为待核样。
+
+### 写入前的授权复查
+
+自定义同步适配器的 `upload`、`move`、`archive` 必须接收并透传关键字参数 `check`。身份核验完成后、调用写入客户端前同步执行 `check()`，失败立即停止。检查覆盖账号和项目授权、素材分配、版本及对应的写入意图或归档依据。已提交给客户端的操作无法靠本地撤权撤回。已有待核对记录时先对账，禁止自动补发。
+
+## 预览、迁移和集合
+
+在 `async with connect(batch.profile, target, private) as cloud` 中调用下列接口。`connect` 和 `import_receipts` 位于 `gflow_cli.f61_cloud`，`Sync` 位于 `gflow_cli.f61_sync`。
+
+1. 对有完整历史资料的项目先用 `import_receipts(index, batch, root, await cloud.frame())` 关联。首轮早期旧版另传本地核对文件 `legacy=path`，其中的 `rows` 每项需包含原回执、任务键 `key`、有序源摘要 `refs`、上传与挂载日志核对所得 `attached`。不补写旧回执。未纳入本机索引的其他任务依赖无法推断，确认前须核对范围。
+2. 用 `sync = Sync(index, cloud)` 和 `await sync.inventory()` 只读检查。日常预览为 `await sync.preview()`，迁移预览为 `await sync.preview(migrate=media_ids)`，分别保存完整清单，遵循[迁移边界](MIGRATION.md)。确认后 `await sync.apply(digest)` 按该摘要执行或续作。回退须另取 `sync.rollback_preview(digest)`，核对已回收条目并单独确认其摘要后再调用 `await sync.apply(digest, undo=rollback_digest)`。回收站保留期限未测，不能当作长期备份。
+3. 后台同步指定 `collections=True` 时仅尝试归档本次新增上传。可单独调用 `gflow_cli.f61_collections.organize(index, cloud, media, create=True)` 按级定位或创建并归档指定上传。调用 `ensure_path` 时默认只定位。多个用途对应不同目录、同父重名、映射变化或写入未明时停止，保留本地目录和已核验的副本。不会自动整理历史项目、重命名、移动或删除集合。
+4. 逐图回收前保存集合编号、路径和层级。恢复到根目录时仅向原编号补归档，目标变化时留在根目录待核对。集合级回收可能展平内容并不可逆地删除子集合，禁止自动执行。

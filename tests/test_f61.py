@@ -314,3 +314,204 @@ async def test_ambiguous_or_out_of_order(setup, issue):
         await f61.run_batch(f61.Batch.model_validate(s.data), s.root, authorized=2)
     s.client.download_image.assert_not_awaited()
     s.client.generate_image.assert_awaited_once()
+
+
+async def test_prepare_only(setup, monkeypatch):
+    from gflow_cli.f61_assets import Index, Target
+    from gflow_cli.f61_cloud import register_batch
+    from gflow_cli.f61_sync import Entry
+
+    s = setup
+    batch = f61.Batch.model_validate(s.data)
+    db = Index(s.tmp_path / "index.db")
+    t = Target(batch.account_sha256, str(batch.project))
+    db.configure(t, enabled=True, authorized=True)
+    register_batch(db, batch)
+    entries = {}
+
+    async def upload(path, *, check):
+        check()
+        e = Entry(str(uuid4()), str(uuid4()), path.name)
+        entries[e.media] = e
+        return e.media
+
+    cloud = AsyncMock(target=t)
+    cloud.listing.return_value = entries
+    cloud.upload.side_effect = upload
+    monkeypatch.setattr(f61, "FlowCloud", lambda *_: cloud)
+    assert await f61.prepare_batch(batch, s.root, db, uploads=6) == 6
+    assert await f61.prepare_batch(batch, s.root, db) == 0
+    assert len(entries) == 6 and not s.calls
+    assert db.db.execute("SELECT count(*) FROM uses").fetchone()[0] == 6
+    db.close()
+
+
+async def test_register_conflict_keeps_original_assignment(setup):
+    from gflow_cli.f61_assets import Asset, Index, Target
+    from gflow_cli.f61_cloud import register_batch
+
+    batch = f61.Batch.model_validate(setup.data)
+    db = Index(setup.tmp_path / "atomic.db")
+    t = Target(batch.account_sha256, str(batch.project))
+    db.configure(t, enabled=True, authorized=True)
+    job = batch.jobs[1]
+    db.ingest([Asset(batch.jobs[0].front, "front", job.key, "默认", job.version, 1)])
+    with pytest.raises(ValueError, match="版本"):
+        register_batch(db, batch)
+    assert not db.jobs(t)
+    assert db.unassigned() == [(job.key, "默认")]
+    db.close()
+
+
+@pytest.mark.parametrize("mismatch", [False, True, "disabled", "reassigned"])
+async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
+    from gflow_cli import f61_cloud as fc
+    from gflow_cli.f61_assets import Index, Target
+    from gflow_cli.f61_sync import Entry
+
+    s = setup
+    batch = f61.Batch.model_validate(s.data)
+    t = Target(batch.account_sha256, str(batch.project))
+    db = Index(s.tmp_path / "full.db")
+    db.configure(t, enabled=True, authorized=True)
+    fc.register_batch(db, batch)
+    frame = [None, [], []]
+    available = {}
+    cloud = AsyncMock(target=t)
+    cloud.frame.return_value = frame
+    cloud.listing.return_value = available
+
+    def add(mid, item, name, refs=None):
+        frame[1].append([item, None, None, [name, None, None, None, mid], t.project])
+        meta = [None] * 7
+        if refs:
+            meta[6] = [None, None, None, [[[None, 1, x] for x in refs]]]
+        frame[2].append(
+            [mid, t.project, item, None, None, meta, [[1], None] if refs else [None, [1]]]
+        )
+
+    async def upload(path, *, check):
+        check()
+        e = Entry(str(uuid4()), str(uuid4()), path.name)
+        available[e.media] = e
+        add(e.media, e.item, e.name)
+        return e.media
+
+    async def generate(*, project_id, req, on_checkpoint):
+        ids = tuple(r.name for r in req.refs)
+        assert not req.ref_paths and all(x in available for x in ids)
+        req.on_bound(ids, [])
+        req.report("wire", {"ids": ids, "intercepted": False})
+        media, workflow = str(uuid4()), str(uuid4())
+        add(media, workflow, "成图", ids[::-1] if mismatch else ids)
+        on_checkpoint(
+            GenerationCheckpoint("remote_started", media_ids=(media,), workflow_ids=(workflow,))
+        )
+        return GeneratedImage(media, workflow, 1, req.prompt, None, "", "private", (160, 90))
+
+    cloud.upload.side_effect = upload
+    s.client.generate_image.side_effect = generate
+    monkeypatch.setattr(f61, "FlowCloud", lambda *_: cloud)
+    s.client.download_image.side_effect = None
+
+    async def download(image, path, **kwargs):
+        kwargs["on_attempt"]()
+        Image.new("RGB", (160, 90)).save(path, "PNG")
+        return path
+
+    s.client.download_image.side_effect = download
+    if mismatch in ("disabled", "reassigned"):
+
+        async def revoke():
+            if not db.db.execute("SELECT 1 FROM tasks WHERE status='pending'").fetchone():
+                return
+            if mismatch == "disabled":
+                db.configure(t, enabled=False, authorized=False)
+            else:
+                db.assign("x0", "默认", None)
+
+        cloud.verify.side_effect = revoke
+        with pytest.raises(ValueError):
+            await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6)
+        s.client.generate_image.assert_not_awaited()
+        db.close()
+        return
+    if mismatch:
+        with pytest.raises(ValueError, match="成图引用"):
+            await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6)
+        with pytest.raises(ValueError, match="对账"):
+            await f61.run_batch(batch, s.root, authorized=1, index=db)
+        # 兼容旧版先写正式回执、后核对云端关联时留下的半成品。
+        folder = s.root / "job-x0"
+        (folder / "receipt.pending.json").rename(folder / "receipt.json")
+        with pytest.raises(ValueError, match="对账"):
+            await f61.run_batch(batch, s.root, authorized=1, index=db)
+        assert s.client.generate_image.await_count == 1
+        db.close()
+        return
+    assert await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6) == 2
+    assert await f61.run_batch(batch, s.root, index=db) == 0
+    with pytest.raises(ValueError):
+        await f61.run_batch(batch, s.tmp_path / "copy", authorized=2, index=db)
+    assert db.result(t, "x0")["review"] == "pending"
+    new = Index(s.tmp_path / "import.db")
+    new.configure(t, enabled=True, authorized=True)
+    for _ in range(2):
+        fc.import_receipts(new, batch, s.root, frame)
+    assert len(new.copies(t)) == 6
+    upper = batch.jobs[0].model_copy(update={"key": "X0"})
+    assert new.result(t, upper.key)["media"] == db.result(t, "x0")["media"]
+    with pytest.raises(ValueError, match="对账"):
+        await f61.run_batch(
+            batch.model_copy(update={"jobs": (upper,)}),
+            s.tmp_path / "repeat",
+            authorized=1,
+            index=new,
+        )
+    assert s.client.generate_image.await_count == 2
+    frame[2][-1][5][6][3][0].reverse()
+    with pytest.raises(ValueError, match="成图引用"):
+        fc.import_receipts(new, batch, s.root, frame)
+    db.close()
+    new.close()
+
+
+async def test_flow_adapter(setup, monkeypatch):
+    from gflow_cli import f61_cloud as fc
+    from gflow_cli.f61_assets import Index, Target
+    from gflow_cli.f61_sync import Entry
+
+    s = setup
+    batch = f61.Batch.model_validate(s.data)
+    t = Target(batch.account_sha256, str(batch.project))
+    monkeypatch.setattr(fc, "FlowApiClient", s.factory)
+    monkeypatch.setattr(fc, "read_project_listing", AsyncMock(return_value=[None, [], []]))
+    s.client.upload_reference_in_place.return_value = SimpleNamespace(in_project=True, name="img")
+    db = Index(s.tmp_path / "adapter.db")
+    assert await fc.sync_pending(db, batch.profile, t, s.root) == {}
+    async with fc.connect(batch.profile, t, s.root) as cloud:
+        assert await cloud.listing() == {}
+        db.configure(t, enabled=True, authorized=True)
+
+        def check():
+            db.require(t)
+
+        assert await cloud.upload(batch.jobs[0].front.path, check=check) == "img"
+        e = Entry("item", "img", "front")
+        s.client.trash_media.return_value = {"media_id": "item", "status": "trashed"}
+        s.client.restore_media.return_value = {"media_id": "item", "status": "restored"}
+        await cloud.move(e, True, check=check)
+        await cloud.move(e, False, check=check)
+        s.client.restore_media.return_value = {"media_id": "other", "status": "restored"}
+        with pytest.raises(ValueError):
+            await cloud.move(e, False, check=check)
+        s.client.upload_reference_in_place.return_value = None
+        with pytest.raises(ValueError):
+            await cloud.upload(batch.jobs[0].front.path, check=check)
+        s.client.page.context.pages = []
+        with pytest.raises(ValueError):
+            await cloud.verify()
+    with pytest.raises(ValueError):
+        async with fc.connect(batch.profile, Target("0" * 64, t.project), s.root):
+            pytest.fail()
+    db.close()

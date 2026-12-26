@@ -21,6 +21,7 @@ from gflow_cli.api.transports._common import (
     migrated_route,
     raise_if_migrated,
 )
+from gflow_cli.api.transports._f61_binding import StrictImageRequest, drive
 from gflow_cli.api.transports._ui_character import CharacterGenerationMixin
 from gflow_cli.api.transports._ui_common import (
     _extract_project_id,
@@ -53,10 +54,31 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 
+async def _run_project_images(
+    page: Page,
+    request: GenerateImageRequest,
+    *,
+    project_id: str | None,
+    out_dir: Path | None,
+    name_resolver: Callable[[str], str | None] | None,
+) -> list[GeneratedImage]:
+    from gflow_cli.api.transports.migrated_composer import run_images
+
+    if isinstance(request, StrictImageRequest):
+        if request.project_id != project_id:
+            raise ValueError("项目与授权不符")
+        return await drive(page, request)
+    return await run_images(
+        page, request, project_id=project_id, out_dir=out_dir, name_resolver=name_resolver
+    )
+
+
 def _resolve_labs_ui_mode(request: GenerateImageRequest) -> UiMode:
     """Resolve required labs UI arm, refusing migrated-only image options."""
     from gflow_cli.config import infer_required_ui_mode, resolve_ui_mode
 
+    if isinstance(request, StrictImageRequest):
+        raise ValueError("未核验的生成路径")
     if request.thinking_level is not None:
         raise ConfigurationError(
             detail=(
@@ -220,7 +242,6 @@ class ImageGenerationMixin(CharacterGenerationMixin):
         page: Page = self._page  # type: ignore[assignment]  # guard in caller
         out_dir = self._out_dir
 
-        from gflow_cli.api.transports.migrated_composer import run_images  # noqa: PLC0415
         from gflow_cli.config import get_settings  # noqa: PLC0415
 
         # #792: a FAILED migrated run leaves this page on the project URL on
@@ -250,7 +271,7 @@ class ImageGenerationMixin(CharacterGenerationMixin):
         self.last_image_route = route
         if route == "migrated":
             try:
-                result = await run_images(
+                result = await _run_project_images(
                     page,
                     request,
                     project_id=project_id,
