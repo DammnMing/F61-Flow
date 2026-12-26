@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 
 from PIL import Image
 from playwright.async_api import BrowserContext, CDPSession
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
 
 from gflow_cli.api.client import FlowApiClient
 from gflow_cli.api.dto import GenerationCheckpoint
@@ -27,7 +27,16 @@ from gflow_cli.config import get_settings
 from gflow_cli.profile_store import is_valid_profile_name, read_account_file
 
 Digest = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
-Text = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
+
+
+def _nonblank(value: str) -> str:
+    # 与 GenerateImageRequest 使用相同的空白判定，保留原文供回执核对。
+    if not value.strip():
+        raise ValueError("文本不能为空")
+    return value
+
+
+Text = Annotated[str, AfterValidator(_nonblank)]
 
 
 class _Record(BaseModel):

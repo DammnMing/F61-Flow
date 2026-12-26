@@ -665,3 +665,20 @@ async def test_bound_status_with_unrelated_submit_reply_stops(short_budget: None
     request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
     with pytest.raises(TransportTimeoutError, match="unrelated"):
         await MigratedComposer().submit_images_and_observe(page, request)
+
+
+async def test_bound_duplicate_during_poll_cleanup_stops(
+    monkeypatch: pytest.MonkeyPatch, short_budget: None
+) -> None:
+    page = _page(_z9_reply(WORKFLOW, PROJECT), _status("ifx_done"))
+    request = BoundImageRequest(prompt="a blue cup", project_id=PROJECT, on_bound=lambda *_: None)
+
+    async def poll(target: FakePage, *args: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            target._fire_request(_batch_url("Z9cAtf"))
+
+    monkeypatch.setattr(_mc_submit_observe, "_poll_composer_error", poll)
+    with pytest.raises(TransportTimeoutError, match="multiple"):
+        await MigratedComposer().submit_images_and_observe(page, request)

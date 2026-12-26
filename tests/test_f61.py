@@ -104,13 +104,17 @@ async def test_serial(setup):
         assert json.loads(path.read_text())["pid"] == 42
 
 
-@pytest.mark.parametrize("bad", ["digest", "prompt", "project", "key", "cap", "account", "image"])
+@pytest.mark.parametrize(
+    "bad", ["digest", "prompt", "control", "project", "key", "cap", "account", "image"]
+)
 async def test_all_before_network(setup, bad):
     s = setup
     if bad == "digest":
         s.jobs[1]["back"]["sha256"] = "0" * 64
     if bad == "prompt":
         s.jobs[1]["prompt"] = " "
+    if bad == "control":
+        s.jobs[1]["prompt"] = "\x1f"
     if bad == "project":
         s.data["project"] = ""
     if bad == "key":

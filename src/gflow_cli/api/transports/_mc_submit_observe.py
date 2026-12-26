@@ -1355,7 +1355,8 @@ class SubmitObserveMixin(MentionMixin):
                         f"migrated host: no {IMAGE_SUBMIT_RPC} or {IMAGE_STATUS_RPC} image "
                         f"result within {IMAGE_REPLY_BUDGET_S:.0f}s of clicking submit"
                     )
-                return status.confirmed_images()
+            # The poll task can still observe a second submission during cancellation.
+            return status.confirmed_images()
         finally:
             # Consume the future's exception even on the paths that never read it
             # (a route error raised first, a timeout): otherwise asyncio logs
