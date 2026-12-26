@@ -13,6 +13,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from gflow_cli.config import get_settings
+from gflow_cli.errors import ConfigurationError
 from gflow_cli.f61_assets import Target
 from gflow_cli.f61_resident import AccountLedger
 from gflow_cli.profile_lease import ProfileLease
@@ -74,7 +75,8 @@ def _identity(entry: Entry) -> str:
 def _check_target(target: object) -> None:
     if not isinstance(target, Target):
         raise ValueError("目标无效")
-    _norm(target.account)
+    if "@" in _norm(target.account):
+        raise ValueError("请传入账号摘要，禁止使用邮箱")
     _norm(target.project)
 
 
@@ -317,8 +319,15 @@ class ClaimQueue:
         if type(data) is not bytes or not data:
             self._move(attempt, "download", "manual")
             return "manual"
+        ledger = _ledger(attempt.target, attempt.key)
+        # The unresolved row excludes other submissions until done is durable.
+        try:
+            ledger.reconcile(media, attempt.token, validate_only=True)
+        except ConfigurationError:
+            self._move(attempt, "download", "manual")
+            return "manual"
         self._move(attempt, "download", "done", data)
-        _ledger(attempt.target, attempt.key).reconcile(media, attempt.token)
+        ledger.reconcile(media, attempt.token)
         return "done"
 
     async def recover(

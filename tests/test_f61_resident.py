@@ -64,7 +64,7 @@ async def test_failed_cohort():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [False, True])
+@pytest.mark.parametrize("failure", [False, True, "mismatch", "refused"])
 @pytest.mark.parametrize("visibility", ["headless", "auto"])
 async def test_mcp_image_queue(tmp_path, monkeypatch, failure, visibility):
     from unittest.mock import Mock
@@ -91,13 +91,16 @@ async def test_mcp_image_queue(tmp_path, monkeypatch, failure, visibility):
     async def generate(*, req, on_checkpoint, **kwargs):
         on_checkpoint(GenerationCheckpoint("submit_attempted"))
         await asyncio.sleep(0)
-        if failure:
+        if failure == "refused":
+            on_checkpoint(GenerationCheckpoint("submit_refused"))
+            pytest.fail("拒绝后不可继续")
+        if failure is True:
             raise TimeoutError
         media = str(uuid4())
         on_checkpoint(
             GenerationCheckpoint("remote_started", media_ids=(media,), workflow_ids=("wf",))
         )
-        return FakeGeneratedImage(media)
+        return FakeGeneratedImage(str(uuid4()) if failure == "mismatch" else media)
 
     client.generate_image.side_effect = generate
 
@@ -251,3 +254,26 @@ async def test_manual_download_keeps_other_entry_blocked(tmp_path):
         == "manual"
     )
     assert AccountLedger(get_settings().home, t.account, "mcp:other").blocked()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_waiter_closes_under_lock():
+    from gflow_cli.f61_resident import ProfileLock
+
+    lock = ProfileLock()
+    client = AsyncMock()
+
+    async def closing(*args):
+        assert lock.locked()
+
+    client.__aexit__.side_effect = closing
+    async with cohort(lock) as group:
+        async with group.borrow(client, ("p",)):
+            pass
+        pending = asyncio.create_task(next_job(lock))
+        await asyncio.sleep(0)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    client.__aexit__.assert_awaited_once()
+    assert not lock.locked()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager, closing, contextmanager
 from hashlib import sha256
@@ -27,7 +28,9 @@ class AccountLedger:
 
     def __init__(self, home: Path, owner: str, key: str) -> None:
         self.path = home / "f61-submissions.sqlite3"
-        self.owner = owner
+        self.owner = (
+            owner if re.fullmatch("[a-f0-9]{64}", owner) else sha256(owner.encode()).hexdigest()
+        )
         self.key = sha256(key.encode()).hexdigest()
 
     @contextmanager
@@ -78,7 +81,7 @@ class AccountLedger:
                 (self.owner, self.key, token),
             )
 
-    def reconcile(self, media: str, evidence: str) -> None:
+    def reconcile(self, media: str, evidence: str, *, validate_only: bool = False) -> None:
         if not self.path.exists():
             return
         with self._transaction() as db:
@@ -91,6 +94,13 @@ class AccountLedger:
             digest = sha256(media.encode()).hexdigest()
             if row[1] != evidence or row[0] not in (None, digest):
                 raise ConfigurationError(detail="回执不属于该次提交，请对账。")
+            if validate_only:
+                if db.execute(
+                    "SELECT 1 FROM submissions WHERE owner=? AND result=? AND task<>?",
+                    (self.owner, digest, self.key),
+                ).fetchone():
+                    raise ConfigurationError(detail="成图编号已归属其他任务，请对账。")
+                return
             if row[0] is None:
                 db.execute(
                     "UPDATE submissions SET result=? WHERE owner=? AND task=?",
@@ -153,6 +163,11 @@ async def cohort(lock: asyncio.Lock) -> AsyncGenerator[Resident, None]:
         acquired = True
         yield group
     finally:
+        # A cancelled last waiter may inherit a live client after the previous
+        # owner released the lock. Serialize teardown with ordinary tools too.
+        if not acquired and group.users == 1 and group.client is not None:
+            await lock.acquire()
+            acquired = True
         group.users -= 1
         try:
             if not group.users:
@@ -188,7 +203,7 @@ async def image_scope(
     out: Path,
     observe: GenerationCheckpointObserver,
     candidate: FlowApiClient,
-) -> AsyncGenerator[tuple[FlowApiClient, GenerationCheckpointObserver], None]:
+) -> AsyncGenerator[tuple[FlowApiClient, GenerationCheckpointObserver, list[str] | None], None]:
     owner = read_account_file(profile)
     eligible = (
         task.task_type == "i2i"
@@ -213,7 +228,7 @@ async def image_scope(
         await group.close()
     if not ledger or not eligible:
         async with candidate as client:
-            yield client, observe
+            yield client, observe, None
         return
 
     result: list[str] = []
@@ -222,13 +237,15 @@ async def image_scope(
         observe(cp)
         if cp.phase == "submit_attempted":
             ledger.begin()
+        if cp.phase == "submit_refused":
+            raise ConfigurationError(detail="平台拒绝本次提交，暂停该账号图片任务，请人工核对。")
         if cp.phase == "remote_started":
             result.extend(cp.media_ids)
 
     key = (profile, owner, project, transport, out, settings)
     scope = group.borrow(candidate, key) if group and reuse else candidate
     async with scope as client:
-        yield client, track
+        yield client, track, result
         if len(result) != 1:
             raise ConfigurationError(detail="成图回执数量不符，请对账。")
         ledger.finish(result[0])

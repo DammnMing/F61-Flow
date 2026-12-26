@@ -357,3 +357,25 @@ async def test_unresolved_account_after_restart(q, tmp_path):
     )
     assert await reopened.execute("three", A, submit=submit, download=download) == "busy"
     assert await reopened.execute("three", B, submit=submit, download=download) == "done"
+
+
+@pytest.mark.asyncio
+async def test_claim_duplicate_media_not_published(q):
+    from gflow_cli.f61_claims import _ledger
+
+    ledger = _ledger(A, "other")
+    ledger.begin()
+    ledger.finish("media")
+    assert (
+        await q.execute(
+            "one", A, submit=AsyncMock(return_value="media"), download=AsyncMock(return_value=b"x")
+        )
+        == "manual"
+    )
+    assert q.status("one") == "manual"
+    assert ledger.blocked()
+
+
+def test_claim_rejects_email(q):
+    with pytest.raises(ValueError):
+        q.register(replace(ONE, key="email", targets=frozenset({Target("demo@example.org", "p")})))

@@ -678,7 +678,7 @@ class FlowWorker:
                             # with the task parameters derived from get_settings().
                             settings=settings,
                         ),
-                    ) as (client, track):
+                    ) as (client, track, receipt):
                         # `project_name` is the key both producers write (mcp/tools.py and
                         # the CLI); this read was `project_title`, which nothing has ever
                         # written, so every agent-supplied name was silently dropped (#628).
@@ -732,6 +732,10 @@ class FlowWorker:
                             generate=_generate,
                         )
 
+                        if receipt is not None and (
+                            len(images) != 1 or receipt != [images[0].media_name]
+                        ):
+                            raise ConfigurationError(detail="成图与提交回执不一致，请对账。")
                         recorder.verify_media_attribution(
                             profile_name=self.profile_name, images=images
                         )
