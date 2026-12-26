@@ -11,7 +11,7 @@ from PIL import Image
 from gflow_cli.f61 import Reference
 from gflow_cli.f61_assets import Asset, Target
 from gflow_cli.f61_claims import ClaimQueue, Entry
-from gflow_cli.f61_dispatch import dispatch
+from gflow_cli.f61_dispatch import audit, dispatch
 from gflow_cli.f61_rebuild import Scope, inspect_target, rebuild
 from gflow_cli.f61_runtime import Monitor, Process, Snapshot
 from gflow_cli.f61_scheduling import Account, Budget, Window
@@ -63,7 +63,7 @@ async def batch(tmp_path, request):
         reports = {}
         for target in (A, B):
             rows = {h: Media(h, h, "") for h in index.jobs(target)}
-            reports[target] = await inspect_target(SCOPE, index, target, rows)
+            reports[target] = await audit(SCOPE, index, target, rows)
         yield (
             queue,
             dict(
@@ -275,7 +275,7 @@ async def test_duplicate_across_batches(batch):
     assert results == {"item-2": "done", "item-1": "done"}
 
 
-@pytest.mark.parametrize("status", ["blocked", "pending", "filing"])
+@pytest.mark.parametrize("status", ["blocked", "pending", "filing", "item", "media"])
 @pytest.mark.parametrize("late", [False, True])
 async def test_unresolved_asset(batch, status, late):
     queue, options = batch
@@ -284,7 +284,13 @@ async def test_unresolved_asset(batch, status, late):
 
     def block():
         with index.transaction():
-            if status == "blocked":
+            if status in ("item", "media"):
+                sql = {
+                    "item": "UPDATE cloud_assets SET item='changed' WHERE account=? AND hash=?",
+                    "media": "UPDATE cloud_assets SET media='changed' WHERE account=? AND hash=?",
+                }
+                index.db.execute(sql[status], (B.account, options["common"]))
+            elif status == "blocked":
                 index.db.execute(
                     "UPDATE sync_jobs SET status='blocked' WHERE account=? AND hash=?",
                     (B.account, options["common"]),
@@ -318,8 +324,8 @@ async def test_audit_identity_conflict(batch):
     rows = {h: Media(h, h, "") for h in index.jobs(A)}
     digest = options["common"]
     rows[digest] = Media("other", digest, "")
-    options["reports"][A] = await inspect_target(SCOPE, index, A, rows)
-    assert options["reports"][A].plan[digest] == "conflict"
+    assert (await inspect_target(SCOPE, index, A, rows)).plan[digest] == "conflict"
+    options["reports"][A] = await audit(SCOPE, index, A, rows)
     calls = []
 
     async def submit(key, target):

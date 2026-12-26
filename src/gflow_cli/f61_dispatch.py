@@ -7,22 +7,41 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from gflow_cli.f61_assets import Index, Target
+from gflow_cli.f61_rebuild import Scope, inspect_target
 from gflow_cli.f61_scheduling import Account, Budget, Task, Window, advise, observe
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from gflow_cli.f61_claims import ClaimQueue, Entry
-    from gflow_cli.f61_rebuild import Report, Scope
     from gflow_cli.f61_runtime import Sample
+    from gflow_cli.f61_sync import Entry as Media
+
+
+Bindings = frozenset[tuple[Target, str, str, str]]
+
+
+async def audit(scope: Scope, index: Index, target: Target, rows: Mapping[str, Media]) -> Bindings:
+    """将审计通过的摘要绑定到本次核对的有效条目与媒体。"""
+    copies = index.copies(target)
+    report = await inspect_target(scope, index, target, rows)
+    return frozenset(
+        (target, row["hash"], row["item"], row["media"])
+        for row in copies
+        if row["active"]
+        and report.plan.get(row["hash"]) == "ready"
+        and row["media"] in rows
+        and rows[row["media"]].media == row["media"]
+        and rows[row["media"]].item == row["item"]
+    )
 
 
 def _owners(
-    index: Index, entry: Entry, common: str, reports: Mapping[Target, Report]
+    index: Index, entry: Entry, common: str, reports: Mapping[Target, Bindings]
 ) -> frozenset[Target]:
     """按款色和版本核对正反面，通用图按指定摘要核对。"""
     rows = index.db.execute(
-        """SELECT w.account,w.project,w.hash FROM wanted w
+        """SELECT w.account,w.project,w.hash,c.item,c.media FROM wanted w
         JOIN cloud_assets c USING(account,project,hash)
         JOIN sync_jobs j USING(account,project,hash)
         WHERE j.status='ready' AND c.active AND c.state='ready'
@@ -35,15 +54,14 @@ def _owners(
             WHERE (a.account,a.project,a.hash)=(w.account,w.project,w.hash)
             AND l.status IN ('filing','pending'))
         AND NOT EXISTS (SELECT 1 FROM plans p WHERE (p.account,p.project)=(w.account,w.project)
-            AND p.status IN ('moving','undoing'))
-""",
+            AND p.status IN ('moving','undoing'))""",
         (common, entry.style, entry.color, entry.version),
     )
     verified: dict[Target, set[str]] = {}
-    for account, project, digest in rows:
+    for account, project, digest, item, media in rows:
         target = Target(account, project)
         report = reports.get(target)
-        if report and report.plan.get(digest) == "ready":
+        if report and (target, digest, item, media) in report:
             verified.setdefault(target, set()).add(digest)
     return frozenset(t for t, hashes in verified.items() if len(hashes) == 3)
 
@@ -53,7 +71,7 @@ def _select(
     index: Index,
     keys: Sequence[str],
     common: str,
-    reports: Mapping[Target, Report],
+    reports: Mapping[Target, Bindings],
     scope: Scope,
     accounts: tuple[Account, ...],
     window: Window,
@@ -89,7 +107,7 @@ async def dispatch(
     index: Index,
     keys: Sequence[str],
     common: str,
-    reports: Mapping[Target, Report],
+    reports: Mapping[Target, Bindings],
     scope: Scope,
     accounts: tuple[Account, ...],
     budget: Budget,
