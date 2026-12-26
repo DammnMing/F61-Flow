@@ -1,3 +1,15 @@
+# F61-Flow
+
+面向服装制作团队的批量图片生成与任务恢复项目。基于 [gflow-cli v0.121.0](https://github.com/ffroliva/gflow-cli/tree/v0.121.0) 独立维护，保留上游历史和 [MIT 许可](LICENSE)。本项目与 Google 及上游维护者无隶属关系。
+
+**当前阶段为技术验证。** 常驻执行、断点恢复和独立部署属于开发目标。下方安装命令、发布徽章和支持渠道均属于上游项目，使用这些命令安装的是上游软件。
+
+[阅读二次开发方案与验收标准](docs/f61/PLAN.md)
+
+---
+
+## 上游项目原始说明
+
 <!-- mcp-name: io.github.ffroliva/gflow-cli -->
 
 <p align="center">
