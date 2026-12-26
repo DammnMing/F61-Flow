@@ -14,12 +14,15 @@ CHILD = Process(11, 101, 1, 20)
 def test_tree_reuse_focus_and_orphan():
     frames = iter(
         [
-            Snapshot({10: 1, 11: 10, 12: 1}, {10: ROOT, 11: CHILD}.__getitem__, 12),
-            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: Process(11, 101, 2, 25)}.__getitem__, 11),
+            Snapshot({10: 1, 11: 10, 12: 1}, {10: ROOT, 11: CHILD}.__getitem__, 12, 300),
+            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: Process(11, 101, 2, 25)}.__getitem__, 11, 300),
             Snapshot(
-                {10: 1, 11: 10, 13: 10}, {10: Process(10, 200, 99, 99), 11: CHILD}.__getitem__, 10
+                {10: 1, 11: 10, 13: 10},
+                {10: Process(10, 200, 99, 99), 11: CHILD}.__getitem__,
+                10,
+                300,
             ),
-            Snapshot({}, {}.__getitem__, None),
+            Snapshot({}, {}.__getitem__, None, 300),
         ]
     )
     monitor = Monitor("r", ROOT, lambda: next(frames))
@@ -53,9 +56,9 @@ def test_fault_does_not_stop_task_or_report_clean_exit():
 def test_unreadable_child_and_pid_replacement():
     frames = iter(
         [
-            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: CHILD}.__getitem__, 10),
-            Snapshot({11: 10}, {}.__getitem__, 11),
-            Snapshot({11: 10}, {11: Process(11, 202, 55, 9)}.__getitem__, 11),
+            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: CHILD}.__getitem__, 10, 300),
+            Snapshot({11: 10}, {}.__getitem__, 11, 300),
+            Snapshot({11: 10}, {11: Process(11, 202, 55, 9)}.__getitem__, 11, 300),
         ]
     )
     monitor = Monitor("r", ROOT, lambda: next(frames))
@@ -88,8 +91,10 @@ def test_hidden_tree_and_idle_release():
 
     script = """
 import subprocess, sys
-with subprocess.Popen([sys.executable, '-I', '-c', 'input()'], stdin=subprocess.PIPE,
+with subprocess.Popen([sys.executable, '-I', '-c', 'print(1, flush=True); input()'],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                       creationflags=subprocess.CREATE_NO_WINDOW) as child:
+    assert child.stdout.readline().strip() == b"1"
     print(child.pid, flush=True)
     input()
     child.communicate(b'\\n', timeout=5)
@@ -147,13 +152,14 @@ def test_attach_failure_is_safe(monkeypatch):
 def test_new_children_and_focus_gaps():
     frames = iter(
         [
-            Snapshot({10: 1}, {10: ROOT}.__getitem__, 12),
+            Snapshot({10: 1}, {10: ROOT}.__getitem__, 12, 300),
             Snapshot(
                 {10: 1, 11: 10, 13: 10},
                 {10: ROOT, 11: CHILD, 13: Process(13, 99, 999, 90)}.__getitem__,
                 None,
+                300,
             ),
-            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: CHILD}.__getitem__, 10),
+            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: CHILD}.__getitem__, 10, 300),
         ]
     )
     monitor = Monitor("r", ROOT, lambda: next(frames))
@@ -161,3 +167,39 @@ def test_new_children_and_focus_gaps():
     row = monitor.sample("work")
     assert row.cpu_seconds == 1 and row.descendants == 1
     assert monitor.sample("exit").focus_entries == 0
+
+
+def test_descendant_can_inherit_dead_root_pid():
+    frames = iter(
+        [
+            Snapshot({10: 1, 11: 10}, {10: ROOT, 11: CHILD}.__getitem__, 10, 300),
+            Snapshot(
+                {11: 10, 10: 11}, {10: Process(10, 201, 0, 7), 11: CHILD}.__getitem__, 10, 300
+            ),
+        ]
+    )
+    monitor = Monitor("r", ROOT, lambda: next(frames))
+    monitor.sample("start")
+    end = monitor.sample("exit")
+    assert end.root_alive is False and end.descendants == 2 and end.rss == 27
+
+
+def test_candidate_replaced_after_snapshot_is_missing():
+    frames = iter(
+        [
+            Snapshot({10: 1}, {10: ROOT}.__getitem__, 20, 300),
+            Snapshot(
+                {10: 1, 11: 10},
+                {10: ROOT, 11: Process(11, 201, 22, 77)}.__getitem__,
+                11,
+                captured_at=200,
+            ),
+            Snapshot({10: 1, 11: 20}, {10: ROOT}.__getitem__, 11, 300),
+        ]
+    )
+    monitor = Monitor("r", ROOT, lambda: next(frames))
+    monitor.sample("start")
+    missing = monitor.sample("work")
+    assert missing.failures == 1 and missing.rss is None and missing.focused is None
+    end = monitor.sample("exit")
+    assert end.cpu_seconds == 0 and end.peak_rss == 10 and end.focus_entries == 0

@@ -22,6 +22,13 @@ class Snapshot:
     parents: Mapping[int, int]
     read: Callable[[int], Process]
     foreground: int | None
+    captured_at: int
+
+    def checked(self, pid: int) -> Process:
+        process = self.read(pid)
+        if process.pid != pid or process.born > self.captured_at:
+            raise ProcessLookupError
+        return process
 
 
 @dataclass(frozen=True)
@@ -46,7 +53,7 @@ class Monitor:
 
     def __init__(self, run_id: str, root: Process, capture: Callable[[], Snapshot]) -> None:
         self.run_id = run_id
-        self.root = root.pid
+        self._root = root
         self._capture = capture
         self._known = {root.pid: root}
         self._baseline: int | None = None
@@ -62,7 +69,7 @@ class Monitor:
         live: dict[int, Process] = {}
         for pid, previous in self._known.items():
             if pid in frame.parents:
-                current = frame.read(pid)
+                current = frame.checked(pid)
                 if current.born == previous.born:
                     live[pid] = current
         pending = list(live.values())
@@ -71,7 +78,7 @@ class Monitor:
             for pid in children.get(parent.pid, ()):
                 if pid in live:
                     continue
-                child = frame.read(pid)
+                child = frame.checked(pid)
                 if child.born >= parent.born:
                     live[pid] = child
                     pending.append(child)
@@ -113,7 +120,8 @@ class Monitor:
         if self._focused is False and focused:
             self._entries += 1
         self._foreground, self._focused = fg, focused
-        alive = self.root in live
+        root = live.get(self._root.pid)
+        alive = root is not None and root.born == self._root.born
         return Sample(
             self.run_id,
             phase,

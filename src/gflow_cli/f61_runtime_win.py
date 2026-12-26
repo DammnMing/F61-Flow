@@ -70,6 +70,9 @@ def read_process(pid: int) -> Process:
 def snapshot() -> Snapshot:
     if sys.platform != "win32":
         raise OSError
+    # 与进程创建时间使用同一 FILETIME 时基，拒绝快照后复用的 PID。
+    captured = c.c_uint64()
+    _kernel.GetSystemTimePreciseAsFileTime(c.byref(captured))
     handle = _kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
     if handle == w.HANDLE(-1).value:
         raise c.WinError(c.get_last_error())
@@ -90,7 +93,7 @@ def snapshot() -> Snapshot:
     window = _user.GetForegroundWindow()
     if window:
         _user.GetWindowThreadProcessId(window, fg)
-    return Snapshot(parents, read_process, fg.value or None)
+    return Snapshot(parents, read_process, fg.value or None, captured.value)
 
 
 def attach(run_id: str, pid: int) -> Monitor | None:
