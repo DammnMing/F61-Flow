@@ -717,7 +717,7 @@ class FlowWorker:
                                 project_id=project_flow_id,
                                 req=request,
                                 count=count,
-                                on_checkpoint=observe_checkpoint,
+                                on_checkpoint=track,
                             )
 
                         local_refs = req.ref_paths  # #1534: an uploaded ref keeps no local path
