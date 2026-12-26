@@ -535,6 +535,46 @@ async def test_upload_reply_persisted_before_recheck(data):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "missing"])
+async def test_migration_rechecks_source_after_identity(data, change):
+    from unittest.mock import AsyncMock
+
+    from gflow_cli.f61_cloud import FlowCloud
+
+    db, (a, *_), assets = data
+    db.ingest([assets[0]])
+    local = Cloud(a)
+    await Sync(db, local).run(uploads=1)
+    media = next(iter(local.rows))
+    path = assets[0].source.path
+
+    def change_source():
+        if change == "replace":
+            path.write_bytes(assets[1].source.read())
+        else:
+            path.unlink()
+
+    client = AsyncMock()
+    cloud = FlowCloud(client, a)
+    cloud.listing = local.listing
+    cloud.verify = AsyncMock(side_effect=change_source)
+    sync = Sync(db, cloud)
+    plan = await sync.preview(migrate=[media])
+    assert plan["move"] == [media]
+    with pytest.raises(ValueError, match="没有可核验的本地源图"):
+        await sync.apply(plan["digest"])
+    cloud.verify.assert_awaited_once()
+    client.trash_media.assert_not_awaited()
+    (copy,) = db.copies(a)
+    assert copy["active"] and copy["state"] == "ready"
+    assert db.db.execute("SELECT status FROM plans").fetchone()[0] == "moving"
+    assert (
+        db.db.execute("SELECT status FROM asset_history WHERE action='migrate'").fetchone()[0]
+        == "pending"
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["upload", "trash", "restore", "rollback"])
 @pytest.mark.parametrize("revoked", ["account", "assignment"])
 async def test_revoke_during_identity_check(data, tmp_path, action, revoked):

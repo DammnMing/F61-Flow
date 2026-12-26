@@ -120,11 +120,14 @@ class Sync:
         allowed = self.index.write_check(self.t, h, media=media, plan=plan)
 
         def check() -> None:
-            self._require(plan)
-            allowed()
             op = self._pending(h)
             if not op or op["id"] != oid:
                 raise ValueError("写入意图变化，请对账")
+            if op["action"] == "migrate":
+                # 身份核验期间本地原图可能已变动，迁移前须再次确认可重建。
+                self.index.source(h)
+            self._require(plan)
+            allowed()
             if plan:
                 phase = "undoing" if op["action"] == "restore" else "moving"
                 if not self.db.execute(
