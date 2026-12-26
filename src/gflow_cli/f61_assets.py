@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import UUID
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Generator, Iterable
 
     from gflow_cli.f61 import Reference
 
@@ -97,6 +98,16 @@ class Index:
     def close(self) -> None:
         self.db.close()
 
+    @contextmanager
+    def transaction(self) -> Generator[None, None, None]:
+        """批量登记、分配和历史关联由最外层调用一起提交或回滚。"""
+        if self.db.in_transaction:
+            yield
+            return
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            yield
+
     def configure(self, t: Target, *, enabled: bool, authorized: bool) -> None:
         if not re.fullmatch("[a-f0-9]{64}", t.account) or (
             t.project and str(UUID(t.project)) != t.project
@@ -111,7 +122,7 @@ class Index:
             self._plan()
 
     def assign(self, style: str, color: str, account: str | None) -> None:
-        with self.db:
+        with self.transaction():
             old = self.db.execute(
                 "SELECT account FROM assignments WHERE style=? AND color=?", (style, color)
             ).fetchone()
@@ -128,7 +139,7 @@ class Index:
             self._plan()
 
     def ingest(self, assets: Iterable[Asset]) -> None:
-        with self.db:
+        with self.transaction():
             for a in assets:
                 if (
                     a.role not in ("common", "front", "back")
@@ -258,6 +269,10 @@ class Index:
             raise ValueError("有效映射不可用")
 
     def result(self, t: Target, task: str) -> sqlite3.Row | None:
-        return self.db.execute(
-            "SELECT * FROM results WHERE account=? AND project=? AND task=?", (*t, task)
-        ).fetchone()
+        rows = self.db.execute(
+            "SELECT * FROM results WHERE account=? AND project=? AND task=? COLLATE NOCASE",
+            (*t, task),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ValueError("历史任务键大小写冲突，请对账")
+        return rows[0] if rows else None

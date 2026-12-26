@@ -8,7 +8,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -17,6 +17,7 @@ from playwright.async_api import TimeoutError as BrowserTimeout
 from gflow_cli.api.image import BoundImageRequest
 from gflow_cli.api.transports._mc_common import (
     COMPOSER,
+    DIRECT_COMMAND_CHANNEL_FRAGMENT,
     IMAGE_STATUS_SUBMIT_RPC,
     IMAGE_SUBMIT_RPC,
     SUBMIT_RPCS,
@@ -37,6 +38,27 @@ _GENERATE = {*SUBMIT_RPCS, IMAGE_STATUS_SUBMIT_RPC, IMAGE_SUBMIT_RPC}
 @dataclass(frozen=True, kw_only=True)
 class StrictImageRequest(BoundImageRequest):
     report: Callable[[str, dict[str, Any]], None] | None = None
+    authorize: Callable[[], None] | None = None
+
+
+def _read_only_batch(raw: str, ids: set[str]) -> bool:
+    """仅将正文和网址一致、可识别为非生成操作的批次交还页面。"""
+    try:
+        (body,) = parse_qs(raw, keep_blank_values=True, errors="strict")["f.req"]
+        groups = json.loads(body)
+        if not isinstance(groups, list):
+            return False
+        actual: set[str] = set()
+        for group in cast(list[Any], groups):
+            if not isinstance(group, list) or not group:
+                return False
+            for frame in cast(list[Any], group):
+                if not isinstance(frame, list) or not frame or not isinstance(frame[0], str):
+                    return False
+                actual.add(frame[0])
+        return bool(ids and actual == ids and not actual & _GENERATE)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return False
 
 
 class Binding:
@@ -88,10 +110,14 @@ class Binding:
         url = urlsplit(r.url)
         rpc = parse_qs(url.query).get("rpcids", [])
         ids = {i for group in rpc for i in group.split(",")}
-        if r.method != "POST" or not (
-            ids & _GENERATE
-            or "batchgenerate" in url.path.lower()
-            or ("batchexecute" in url.path and not ids)
+        batch = url.path.lower().rstrip("/").endswith("/batchexecute")
+        alternate = (
+            DIRECT_COMMAND_CHANNEL_FRAGMENT in url.path or "batchgenerate" in url.path.lower()
+        )
+        if r.method != "POST" or (
+            not alternate
+            and not ids & _GENERATE
+            and (not batch or _read_only_batch(r.post_data or "", ids))
         ):
             await route.fallback()
             return
@@ -99,15 +125,21 @@ class Binding:
         try:
             self.valid = (
                 self.attempts == 1
+                and batch
+                and not alternate
                 and url.scheme == "https"
                 and url.hostname == "flow.google.com"
                 and rpc == [IMAGE_STATUS_SUBMIT_RPC]
                 and self.matches(r.post_data or "")
             )
+            if self.valid and not self.probe and self.req.authorize:
+                self.req.authorize()
             if self.valid and self.req.report:
                 self.req.report(
                     "wire", dict(ids=self.ids, intercepted=self.probe, time=time.time())
                 )
+            if self.valid and not self.probe and self.req.authorize:
+                self.req.authorize()
         except Exception:
             self.valid = False
         finally:

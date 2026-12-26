@@ -44,6 +44,9 @@ def test_parse():
         "chars",
         "early",
         "probe",
+        "hidden",
+        "agent",
+        "revoked",
     ],
 )
 async def test_guard(bad):
@@ -92,12 +95,38 @@ async def test_guard(bad):
         "ogiZ0b" if bad == "other" else "Z9cAtf"
     )
     route.request.post_data = "" if bad == "empty" else urlencode({"f.req": json.dumps(body)})
+    if bad == "hidden":
+        route.request.url = "https://flow.google.com/batchexecute?rpcids=iFxMud"
+    if bad == "agent":
+        route.request.url = (
+            "https://flow.google.com/flowCreationAgent/streamCreationAgentChat/channel"
+        )
+    if bad == "revoked":
+        from dataclasses import replace
+
+        def denied():
+            raise ValueError("账户已停用")
+
+        guard.req = replace(req, authorize=denied)
+    if bad in ("hidden", "agent"):
+        guard.probe = True
     await guard.route(route)
     if bad == "double":
         await guard.route(route)
     assert route.continue_.await_count == int(bad in ("", "double"))
     assert route.abort.await_count == int(bool(bad))
     assert guard.valid == (bad in ("", "probe"))
+    route.fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_status_read_still_allowed():
+    route = AsyncMock()
+    route.request.method = "POST"
+    route.request.url = "https://flow.google.com/batchexecute?rpcids=iFxMud"
+    route.request.post_data = urlencode({"f.req": json.dumps([[["iFxMud", "[]"]]])})
+    await Binding(image_request(["a", "b", "c"]), probe=True).route(route)
+    route.fallback.assert_awaited_once()
 
 
 def image_request(names):

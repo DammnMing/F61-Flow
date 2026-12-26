@@ -345,7 +345,25 @@ async def test_prepare_only(setup, monkeypatch):
     db.close()
 
 
-async def test_indexed_generation_and_import(setup, monkeypatch):
+async def test_register_conflict_keeps_original_assignment(setup):
+    from gflow_cli.f61_assets import Asset, Index, Target
+    from gflow_cli.f61_cloud import register_batch
+
+    batch = f61.Batch.model_validate(setup.data)
+    db = Index(setup.tmp_path / "atomic.db")
+    t = Target(batch.account_sha256, str(batch.project))
+    db.configure(t, enabled=True, authorized=True)
+    job = batch.jobs[1]
+    db.ingest([Asset(batch.jobs[0].front, "front", job.key, "默认", job.version, 1)])
+    with pytest.raises(ValueError, match="版本"):
+        register_batch(db, batch)
+    assert not db.jobs(t)
+    assert db.unassigned() == [(job.key, "默认")]
+    db.close()
+
+
+@pytest.mark.parametrize("mismatch", [False, True, "disabled", "reassigned"])
+async def test_indexed_generation_and_import(setup, monkeypatch, mismatch):
     from gflow_cli import f61_cloud as fc
     from gflow_cli.f61_assets import Index, Target
     from gflow_cli.f61_sync import Entry
@@ -383,7 +401,7 @@ async def test_indexed_generation_and_import(setup, monkeypatch):
         req.on_bound(ids, [])
         req.report("wire", {"ids": ids, "intercepted": False})
         media, workflow = str(uuid4()), str(uuid4())
-        add(media, workflow, "成图", ids)
+        add(media, workflow, "成图", ids[::-1] if mismatch else ids)
         on_checkpoint(
             GenerationCheckpoint("remote_started", media_ids=(media,), workflow_ids=(workflow,))
         )
@@ -400,6 +418,35 @@ async def test_indexed_generation_and_import(setup, monkeypatch):
         return path
 
     s.client.download_image.side_effect = download
+    if mismatch in ("disabled", "reassigned"):
+
+        async def revoke():
+            if not db.db.execute("SELECT 1 FROM tasks WHERE status='pending'").fetchone():
+                return
+            if mismatch == "disabled":
+                db.configure(t, enabled=False, authorized=False)
+            else:
+                db.assign("x0", "默认", None)
+
+        cloud.verify.side_effect = revoke
+        with pytest.raises(ValueError):
+            await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6)
+        s.client.generate_image.assert_not_awaited()
+        db.close()
+        return
+    if mismatch:
+        with pytest.raises(ValueError, match="成图引用"):
+            await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6)
+        with pytest.raises(ValueError, match="对账"):
+            await f61.run_batch(batch, s.root, authorized=1, index=db)
+        # 兼容旧版先写正式回执、后核对云端关联时留下的半成品。
+        folder = s.root / "job-x0"
+        (folder / "receipt.pending.json").rename(folder / "receipt.json")
+        with pytest.raises(ValueError, match="对账"):
+            await f61.run_batch(batch, s.root, authorized=1, index=db)
+        assert s.client.generate_image.await_count == 1
+        db.close()
+        return
     assert await f61.run_batch(batch, s.root, authorized=2, index=db, uploads=6) == 2
     assert await f61.run_batch(batch, s.root, index=db) == 0
     with pytest.raises(ValueError):
@@ -410,6 +457,16 @@ async def test_indexed_generation_and_import(setup, monkeypatch):
     for _ in range(2):
         fc.import_receipts(new, batch, s.root, frame)
     assert len(new.copies(t)) == 6
+    upper = batch.jobs[0].model_copy(update={"key": "X0"})
+    assert new.result(t, upper.key)["media"] == db.result(t, "x0")["media"]
+    with pytest.raises(ValueError, match="对账"):
+        await f61.run_batch(
+            batch.model_copy(update={"jobs": (upper,)}),
+            s.tmp_path / "repeat",
+            authorized=1,
+            index=new,
+        )
+    assert s.client.generate_image.await_count == 2
     frame[2][-1][5][6][3][0].reverse()
     with pytest.raises(ValueError, match="成图引用"):
         fc.import_receipts(new, batch, s.root, frame)

@@ -52,7 +52,7 @@ class Cloud:
 
     async def upload(self, path):
         self.calls.append("upload")
-        entry = Entry(str(uuid4()), str(uuid4()), path.name)
+        entry = Entry(str(uuid4()), str(uuid4()), f"{path.stem}-a1b2c3d4{path.suffix}")
         self.rows[entry.media] = entry
         if self.lost:
             raise TimeoutError
@@ -63,6 +63,56 @@ class Cloud:
 
         self.calls.append("trash" if trash else "restore")
         self.pending = replace(entry, trash=trash)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", [True, False])
+async def test_upload_cannot_claim_unrelated_media(data, old):
+    db, (a, *_), assets = data
+    db.ingest(assets)
+    cloud = Cloud(a)
+    sync = Sync(db, cloud)
+    manual = Entry("old-item", "old-media", "manual.png")
+    if old:
+        cloud.rows[manual.media] = manual
+
+    async def wrong_receipt(path):
+        cloud.calls.append("upload")
+        cloud.rows[manual.media] = manual
+        return manual.media
+
+    cloud.upload = wrong_receipt
+    for _ in range(2):
+        with pytest.raises(ValueError, match="对账"):
+            await sync.run(uploads=1)
+    assert not db.copies(a)
+    assert not (await sync.preview(migrate=[manual.media]))["move"]
+    assert cloud.calls == ["upload"]
+
+
+@pytest.mark.asyncio
+async def test_old_rollback_cannot_undo_newer_migration(data):
+    db, (a, *_), assets = data
+    db.ingest(assets)
+    cloud = Cloud(a)
+    sync = Sync(db, cloud)
+    await sync.run(uploads=1)
+    original = next(iter(cloud.rows))
+    with db.db:
+        db.track(a, assets[0].source.sha256, "item2", "copy", "other", "upload")
+    cloud.rows["copy"] = Entry("item2", "copy", "other")
+    daily = (await sync.preview())["digest"]
+    await sync.apply(daily)
+    stale = sync.rollback_preview(daily)["digest"]
+    del cloud.rows[original]
+    await sync.run(restore=True)
+    migration = (await sync.preview(migrate=["copy"]))["digest"]
+    await sync.apply(migration)
+    with pytest.raises(ValueError, match="失效"):
+        await sync.apply(daily, undo=stale)
+    assert cloud.rows["copy"].trash and cloud.calls.count("restore") == 1
+    await sync.apply(migration, undo=sync.rollback_preview(migration)["digest"])
+    assert not cloud.rows["copy"].trash
 
 
 @pytest.mark.asyncio

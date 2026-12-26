@@ -133,11 +133,12 @@ def _inspect(path: Path) -> dict[str, object]:
         )
 
 
-def _completed(folder: Path, intent: dict[str, object]) -> _Receipt:
+def _completed(folder: Path, intent: dict[str, object], *, pending: bool = False) -> _Receipt:
     try:
         if json.loads((folder / "intent.json").read_bytes()) != intent:
             raise ValueError("同键输入冲突")
-        receipt = _Receipt.model_validate_json((folder / "receipt.json").read_bytes())
+        path = folder / ("receipt.pending.json" if pending else "receipt.json")
+        receipt = _Receipt.model_validate_json(path.read_bytes())
         if receipt.intent_sha256 != sha256((folder / "intent.json").read_bytes()).hexdigest():
             raise ValueError("回执与提交意图不符")
         if json.loads((folder / "bound.json").read_bytes()) != list(receipt.reference_ids):
@@ -153,7 +154,9 @@ def _completed(folder: Path, intent: dict[str, object]) -> _Receipt:
         raise ValueError("存在未决任务、输入冲突或回执损坏，请先对账") from exc
 
 
-def _preflight(batch: Batch, root: Path | None, authorized: int) -> tuple[list[Job], set[str]]:
+def _preflight(
+    batch: Batch, root: Path | None, authorized: int, index: Index | None = None
+) -> tuple[list[Job], set[str]]:
     pending: list[Job] = []
     media: set[str] = set()
     keys: set[str] = set()
@@ -172,6 +175,14 @@ def _preflight(batch: Batch, root: Path | None, authorized: int) -> tuple[list[J
         folder = root / f"job-{job.key.lower()}"
         if folder.exists():
             receipt = _completed(folder, batch.intent(job))
+            if index:
+                t = Target(batch.account_sha256, str(batch.project))
+                result = index.result(t, job.key)
+                if not result or (result["media"], result["workflow"]) != (
+                    receipt.media,
+                    receipt.workflow,
+                ):
+                    raise ValueError("回执与成图索引未核对，请对账")
             if receipt.media in media:
                 raise ValueError("媒体编号重复，请对账")
             media.add(receipt.media)
@@ -225,11 +236,12 @@ async def _one(
     pid: int,
     media: set[str],
     prepared: dict[str, Entry] | None = None,
+    authorize: Callable[[], None] | None = None,
 ) -> None:
     start = time.monotonic()
     folder = root / f"job-{job.key.lower()}"
     with TemporaryDirectory(dir=root) as temp:
-        request = _request(job, batch, folder, Path(temp), prepared)
+        request = _request(job, batch, folder, Path(temp), prepared, authorize)
         folder.mkdir()
         _save(folder / "intent.json", batch.intent(job))
 
@@ -293,17 +305,27 @@ async def _one(
             )
         )
         target.rename(folder / receipt.file)
-        _save(folder / "receipt.json", receipt.model_dump())
-        _completed(folder, batch.intent(job))
+        indexed = prepared is not None
+        _save(
+            folder / ("receipt.pending.json" if indexed else "receipt.json"), receipt.model_dump()
+        )
+        _completed(folder, batch.intent(job), pending=indexed)
 
 
-def _validate_job(index: Index, t: Target, batch: Batch, job: Job) -> tuple[str, str]:
+def _validate_job(
+    index: Index, t: Target, batch: Batch, job: Job, *, submitting: bool = False
+) -> tuple[str, str]:
     index.require(t)
     intent = sha256(json.dumps(batch.intent(job), sort_keys=True).encode()).hexdigest()
     prior = index.db.execute(
         "SELECT intent,status FROM tasks WHERE account=? AND project=? AND task=?", (*t, job.key)
     ).fetchone()
-    if index.result(t, job.key) or (prior and tuple(prior) != (intent, "prepared")):
+    expected = "pending" if submitting else "prepared"
+    if (
+        index.result(t, job.key)
+        or (submitting and not prior)
+        or (prior and tuple(prior) != (intent, expected))
+    ):
         raise ValueError("索引已有提交或输入冲突，请对账")
     source = index.db.execute(
         """SELECT f.style,f.color FROM wanted f JOIN wanted b
@@ -354,7 +376,7 @@ async def _run(
     """授权仅针对传入的批次。返回本次新增张数，异常或取消直接向调用者传播。"""
     settings, profile = _profile(batch)
     root = root.resolve()
-    pending, media = _preflight(batch, root, authorized)
+    pending, media = _preflight(batch, root, authorized, index)
     if not pending:
         return 0
     t = Target(batch.account_sha256, str(batch.project))
@@ -428,9 +450,18 @@ async def _generate_indexed(
             (*t, job.key),
         )
     await FlowCloud(client, t).verify()
-    await _one(client, batch, job, root, run, pid, media, prepared)
+
+    def authorize() -> None:
+        if _validate_job(index, t, batch, job, submitting=True) != (style, color):
+            raise ValueError("款色分配已变更")
+        active = {r["hash"]: r["media"] for r in index.copies(t) if r["active"]}
+        if any(active.get(ref.sha256) != prepared[ref.sha256].media for ref in job.refs):
+            raise ValueError("三图映射已变化，请对账")
+
+    authorize()
+    await _one(client, batch, job, root, run, pid, media, prepared, authorize)
     folder = root / f"job-{job.key.lower()}"
-    done = _completed(folder, batch.intent(job))
+    done = _completed(folder, batch.intent(job), pending=True)
     cloud = FlowCloud(client, t)
     for attempt in range(5):
         frame = await cloud.frame()
@@ -469,9 +500,17 @@ async def _generate_indexed(
             ),
         )
 
+    # 关联或数据库写入失败时保留待核对回执，重放不得跳过本款。
+    (folder / "receipt.pending.json").rename(folder / "receipt.json")
+
 
 def _request(
-    job: Job, batch: Batch, folder: Path, temp: Path, prepared: dict[str, Entry] | None
+    job: Job,
+    batch: Batch,
+    folder: Path,
+    temp: Path,
+    prepared: dict[str, Entry] | None,
+    authorize: Callable[[], None] | None = None,
 ) -> StrictImageRequest:
     paths: list[Path] = []
     refs: list[ImageRef] = []
@@ -497,6 +536,7 @@ def _request(
         _save(folder / "bound.json", ids)
 
     request = StrictImageRequest(
+        authorize=authorize,
         refs=tuple(refs),
         report=lambda name, event: _save(folder / f"{name}.json", event),
         project_id=str(batch.project),

@@ -173,6 +173,12 @@ async def sync_pending(
 
 
 def catalog_job(index: Index, t: Target, job: Job) -> None:
+    with index.transaction():
+        index.require(t)
+        _catalog_job(index, t, job)
+
+
+def _catalog_job(index: Index, t: Target, job: Job) -> None:
     style = job.key
     existing = index.db.execute(
         "SELECT account FROM assignments WHERE style=? AND color=?", (style, "默认")
@@ -194,8 +200,9 @@ def register_batch(index: Index, batch: Batch) -> None:
     t = Target(batch.account_sha256, str(batch.project))
     index.require(t)
     _preflight(batch, None, 10)
-    for job in batch.jobs:
-        catalog_job(index, t, job)
+    with index.transaction():
+        for job in batch.jobs:
+            catalog_job(index, t, job)
 
 
 def import_receipts(
@@ -250,8 +257,9 @@ def import_receipts(
             ):
                 raise ValueError("未确认上传来源")
         validated.append((job, ids, media, workflow, path))
-    for job, ids, media, workflow, path in validated:
-        _record_history(index, t, rows, job, ids, media, workflow, path)
+    with index.transaction():
+        for job, ids, media, workflow, path in validated:
+            _record_history(index, t, rows, job, ids, media, workflow, path)
 
 
 def _record_history(
@@ -264,9 +272,11 @@ def _record_history(
     workflow: str,
     path: Path,
 ) -> None:
-    catalog_job(index, t, job)
-    with index.db:
+    with index.transaction():
         previous = index.result(t, job.key)
+        if previous and previous["task"] != job.key:
+            raise ValueError("历史任务键大小写冲突")
+        catalog_job(index, t, job)
         if previous and (previous["media"], previous["workflow"]) != (media, workflow):
             raise ValueError("历史任务冲突")
         for slot, (mid, ref) in enumerate(zip(ids, job.refs, strict=True)):

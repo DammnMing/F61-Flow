@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from hashlib import sha256
@@ -43,6 +44,14 @@ def _check(row: sqlite3.Row, e: Entry) -> None:
 
 def _digest(body: str) -> str:
     return sha256(body.encode()).hexdigest()
+
+
+def _verify_upload(filename: str, e: Entry) -> None:
+    # 客户端可能在随机文件名后再加八位标识。只在首次绑定时校验。
+    path = Path(filename)
+    pattern = rf"{re.escape(path.stem)}(?:-[0-9a-f]{{8}})?{re.escape(path.suffix)}"
+    if not re.fullmatch(pattern, e.name):
+        raise ValueError("上传条目与本次文件不符，请对账")
 
 
 class Sync:
@@ -88,6 +97,7 @@ class Sync:
                 raise ValueError("操作已被其他进程处理，请对账")
             h = row["hash"]
             if row["action"] == "upload":
+                _verify_upload(row["detail"], e)
                 self.index.track(self.t, h, e.item, e.media, e.name, "upload")
             else:
                 state = {"migrate": "retired", "trash": "trash", "restore": "ready"}[row["action"]]
@@ -211,7 +221,9 @@ class Sync:
                 raise
         return out
 
-    async def _write(self, h: str, old: Entry | None, known: list[str]) -> dict[str, Entry]:
+    async def _write(
+        self, h: str, old: Entry | None, known: list[str], existing: set[str]
+    ) -> dict[str, Entry]:
         ref = self.index.source(h)
         data = ref.read()
         name = uuid4().hex + ref.path.suffix
@@ -236,6 +248,8 @@ class Sync:
                 await self.cloud.move(old, False)
             else:
                 media = await self.cloud.upload(path)
+                if not media or media in existing:
+                    raise ValueError("上传回执缺失或指向已有媒体，请对账")
                 with self.db:
                     self.db.execute("UPDATE asset_history SET media=? WHERE id=?", (media, oid))
         return await self._settle(h)
@@ -323,21 +337,31 @@ class Sync:
         if not stored or _digest(stored[0]) != digest:
             raise ValueError("原始清单缺失")
         moves = self.db.execute(
-            """SELECT media,status FROM asset_history WHERE account=?
+            """SELECT id,media,status FROM asset_history WHERE account=?
             AND project=? AND detail=? AND action IN ('trash','migrate') ORDER BY id""",
             (*self.t, digest),
         ).fetchall()
         if any(r["status"] != "done" for r in moves):
             raise ValueError("回收状态未确认，先核对")
+        # 同一编号可能已按需恢复并再次迁移。只允许撤销本清单仍拥有的回收。
+        for move in moves:
+            if self.db.execute(
+                """SELECT 1 FROM asset_history WHERE account=? AND project=? AND media=?
+                AND id>? AND action IN ('restore','trash','migrate')
+                AND NOT (action='restore' AND detail=?)""",
+                (*self.t, move["media"], move["id"], digest),
+            ).fetchone():
+                raise ValueError("回退清单已失效，请核对后续操作")
         body = dict(original=digest, restore=[r["media"] for r in moves], target=list(self.t))
         return dict(**body, digest=_digest(json.dumps(body, sort_keys=True)))
 
     async def apply(self, digest: str, *, undo: str | None = None) -> None:
         if undo is not None and undo != self.rollback_preview(digest)["digest"]:
             raise ValueError("回退确认清单不符")
-        await self._execute(digest, undo is not None)
+        await self._execute(digest, undo)
 
-    async def _execute(self, digest: str, undo: bool) -> None:
+    async def _execute(self, digest: str, confirmation: str | None) -> None:
+        undo = confirmation is not None
         self._require(digest)
         p = self.db.execute(
             "SELECT * FROM plans WHERE digest=? AND account=? AND project=?", (digest, *self.t)
@@ -355,6 +379,10 @@ class Sync:
         if p["status"] == "preview" and plan != self._snapshot(rows, plan["scope"]):
             raise ValueError("清单已变化")
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._require(digest)
+            if undo and confirmation != self.rollback_preview(digest)["digest"]:
+                raise ValueError("回退清单已变化")
             if not self.db.execute(
                 "UPDATE plans SET status=? WHERE digest=? AND status=?",
                 (phase, digest, p["status"]),
@@ -364,10 +392,15 @@ class Sync:
             await self._apply_one(digest, plan, m, undo)
         rows = await self.cloud.listing()
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self._require(digest)
+            if not self.db.execute(
+                "UPDATE plans SET status=? WHERE digest=? AND status=?", (end, digest, phase)
+            ).rowcount:
+                raise ValueError("清单状态变化")
             for h in {r["hash"] for r in plan["before"]}:
                 ready, _ = self._choose(h, rows)
                 self.index.select(self.t, h, ready.media if ready else None)
-            self.db.execute("UPDATE plans SET status=? WHERE digest=?", (end, digest))
 
     async def _reposition(
         self, op: sqlite3.Row, e: Entry, rows: dict[str, Entry]
@@ -418,7 +451,7 @@ class Sync:
                 raise ValueError("需要授权恢复")
             if not old and not uploads:
                 raise ValueError("缺少上传授权")
-            rows = await self._write(h, old, known)
+            rows = await self._write(h, old, known, set(rows))
             if not old:
                 uploads -= 1
             ready, _ = self._choose(h, rows)
@@ -452,6 +485,11 @@ class Sync:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self._require(digest)
+            phase = "undoing" if undo else "moving"
+            if not self.db.execute(
+                "SELECT 1 FROM plans WHERE digest=? AND status=?", (digest, phase)
+            ).fetchone():
+                raise ValueError("清单状态变化")
             r = next(r for r in self.index.copies(self.t) if r["media"] == m)
             _check(r, e)
             if r["hash"] != h or r["item"] != before["item"] or r["protected"] or e.trash != undo:
